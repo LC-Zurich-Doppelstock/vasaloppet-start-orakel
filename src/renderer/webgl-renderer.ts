@@ -3,7 +3,7 @@ import { Camera } from './camera';
 import { Track } from '../physics/track';
 
 // ============================================================
-// Shader sources (inline for simplicity in Phase 1)
+// Shader sources
 // ============================================================
 
 const PARTICLE_VERT = `#version 300 es
@@ -84,6 +84,38 @@ void main() {
 }
 `;
 
+// Track surface with elevation shading
+const TRACK_SURFACE_VERT = `#version 300 es
+precision highp float;
+
+in vec2 a_position;
+in float a_elevation;
+
+uniform mat4 u_viewProj;
+
+out float v_elevation;
+
+void main() {
+  v_elevation = a_elevation;
+  gl_Position = u_viewProj * vec4(a_position, 0.0, 1.0);
+}
+`;
+
+const TRACK_SURFACE_FRAG = `#version 300 es
+precision highp float;
+
+in float v_elevation;
+
+out vec4 fragColor;
+
+void main() {
+  // Darker base color, gets slightly lighter with elevation
+  float t = clamp(v_elevation / 60.0, 0.0, 1.0);
+  vec3 color = mix(vec3(0.15, 0.17, 0.22), vec3(0.22, 0.25, 0.32), t);
+  fragColor = vec4(color, 0.8);
+}
+`;
+
 // ============================================================
 // Helper: compile shaders and link program
 // ============================================================
@@ -139,7 +171,7 @@ export class WebGLRenderer {
     pointSize: WebGLUniformLocation;
   };
 
-  // Track rendering
+  // Track outline rendering
   private trackProgram: WebGLProgram;
   private trackVAO: WebGLVertexArrayObject;
   private trackVBO: WebGLBuffer;
@@ -147,6 +179,15 @@ export class WebGLRenderer {
   private trackUniforms: {
     viewProj: WebGLUniformLocation;
     color: WebGLUniformLocation;
+  };
+
+  // Track surface rendering (filled polygon with elevation shading)
+  private surfaceProgram: WebGLProgram;
+  private surfaceVAO: WebGLVertexArrayObject;
+  private surfaceVBO: WebGLBuffer;
+  private surfaceVertexCount: number = 0;
+  private surfaceUniforms: {
+    viewProj: WebGLUniformLocation;
   };
 
   // Start line rendering
@@ -165,7 +206,7 @@ export class WebGLRenderer {
     // Setup GL state
     gl.enable(gl.BLEND);
     gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
-    gl.clearColor(0.1, 0.1, 0.18, 1.0);
+    gl.clearColor(0.08, 0.08, 0.14, 1.0);
 
     // --- Particle program setup ---
     this.particleProgram = createProgram(gl, PARTICLE_VERT, PARTICLE_FRAG);
@@ -210,7 +251,7 @@ export class WebGLRenderer {
 
     gl.bindVertexArray(null);
 
-    // --- Track program setup ---
+    // --- Track outline program setup ---
     this.trackProgram = createProgram(gl, TRACK_VERT, TRACK_FRAG);
     this.trackUniforms = {
       viewProj: gl.getUniformLocation(this.trackProgram, 'u_viewProj')!,
@@ -226,7 +267,26 @@ export class WebGLRenderer {
     gl.vertexAttribPointer(aTrackPos, 2, gl.FLOAT, false, 0, 0);
     gl.bindVertexArray(null);
 
-    // Start line VAO
+    // --- Track surface program setup ---
+    this.surfaceProgram = createProgram(gl, TRACK_SURFACE_VERT, TRACK_SURFACE_FRAG);
+    this.surfaceUniforms = {
+      viewProj: gl.getUniformLocation(this.surfaceProgram, 'u_viewProj')!,
+    };
+
+    this.surfaceVAO = gl.createVertexArray()!;
+    gl.bindVertexArray(this.surfaceVAO);
+    this.surfaceVBO = gl.createBuffer()!;
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.surfaceVBO);
+    // Interleaved: x, y, elevation (3 floats per vertex)
+    const aSurfPos = gl.getAttribLocation(this.surfaceProgram, 'a_position');
+    gl.enableVertexAttribArray(aSurfPos);
+    gl.vertexAttribPointer(aSurfPos, 2, gl.FLOAT, false, 12, 0);
+    const aSurfElev = gl.getAttribLocation(this.surfaceProgram, 'a_elevation');
+    gl.enableVertexAttribArray(aSurfElev);
+    gl.vertexAttribPointer(aSurfElev, 1, gl.FLOAT, false, 12, 8);
+    gl.bindVertexArray(null);
+
+    // Start line VAO (reuses track program)
     this.startLineVAO = gl.createVertexArray()!;
     gl.bindVertexArray(this.startLineVAO);
     this.startLineVBO = gl.createBuffer()!;
@@ -238,30 +298,56 @@ export class WebGLRenderer {
   }
 
   /**
-   * Upload track boundary geometry.
+   * Upload track geometry (boundaries, surface, start line).
    */
   setTrack(track: Track): void {
     const gl = this.gl;
-    const points = track.getBoundaryPoints();
 
-    // Line loop: connect all corners back to the first
-    const data = new Float32Array(points.length * 2 + 2);
-    for (let i = 0; i < points.length; i++) {
-      data[i * 2] = points[i].x;
-      data[i * 2 + 1] = points[i].y;
+    // --- Track outline ---
+    // Left boundary forward, then right boundary backward (closed loop)
+    const outline = track.getBoundaryPoints();
+    const outlineData = new Float32Array((outline.length + 1) * 2);
+    for (let i = 0; i < outline.length; i++) {
+      outlineData[i * 2] = outline[i].x;
+      outlineData[i * 2 + 1] = outline[i].y;
     }
     // Close the loop
-    data[points.length * 2] = points[0].x;
-    data[points.length * 2 + 1] = points[0].y;
-    this.trackVertexCount = points.length + 1;
+    outlineData[outline.length * 2] = outline[0].x;
+    outlineData[outline.length * 2 + 1] = outline[0].y;
+    this.trackVertexCount = outline.length + 1;
 
     gl.bindBuffer(gl.ARRAY_BUFFER, this.trackVBO);
-    gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
+    gl.bufferData(gl.ARRAY_BUFFER, outlineData, gl.STATIC_DRAW);
 
-    // Start line: vertical line at x=0
+    // --- Track surface (triangle strip between left and right boundaries) ---
+    // For each centerline point, we have a left and right boundary point
+    // Create a triangle strip: L0, R0, L1, R1, L2, R2, ...
+    const n = track.n;
+    const surfaceData = new Float32Array(n * 2 * 3); // 2 verts per point, 3 floats per vert (x, y, elev)
+    for (let i = 0; i < n; i++) {
+      const li = track.leftBoundary[i];
+      const ri = track.rightBoundary[i];
+      const elev = track.celev[i];
+
+      // Left vertex
+      surfaceData[i * 6]     = li.x;
+      surfaceData[i * 6 + 1] = li.y;
+      surfaceData[i * 6 + 2] = elev;
+      // Right vertex
+      surfaceData[i * 6 + 3] = ri.x;
+      surfaceData[i * 6 + 4] = ri.y;
+      surfaceData[i * 6 + 5] = elev;
+    }
+    this.surfaceVertexCount = n * 2;
+
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.surfaceVBO);
+    gl.bufferData(gl.ARRAY_BUFFER, surfaceData, gl.STATIC_DRAW);
+
+    // --- Start line ---
+    const startLine = track.getStartLinePoints();
     const startLineData = new Float32Array([
-      0, track.minY,
-      0, track.maxY,
+      startLine.left.x, startLine.left.y,
+      startLine.right.x, startLine.right.y,
     ]);
     gl.bindBuffer(gl.ARRAY_BUFFER, this.startLineVBO);
     gl.bufferData(gl.ARRAY_BUFFER, startLineData, gl.STATIC_DRAW);
@@ -269,7 +355,6 @@ export class WebGLRenderer {
 
   /**
    * Resize the canvas to match its display size.
-   * Returns true if the size changed.
    */
   resize(): boolean {
     const canvas = this.canvas;
@@ -299,20 +384,24 @@ export class WebGLRenderer {
 
     const vpMatrix = camera.getViewProjectionMatrix();
 
-    // --- Draw track boundary ---
+    // --- Draw track surface (filled) ---
+    if (this.surfaceVertexCount > 0) {
+      gl.useProgram(this.surfaceProgram);
+      gl.uniformMatrix4fv(this.surfaceUniforms.viewProj, false, vpMatrix);
+      gl.bindVertexArray(this.surfaceVAO);
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, this.surfaceVertexCount);
+    }
+
+    // --- Draw track outline ---
     gl.useProgram(this.trackProgram);
     gl.uniformMatrix4fv(this.trackUniforms.viewProj, false, vpMatrix);
 
-    // Track fill (dark surface)
-    // We'll skip fill for now and just draw the outline
-
-    // Track outline
-    gl.uniform4f(this.trackUniforms.color, 0.3, 0.35, 0.4, 0.6);
+    gl.uniform4f(this.trackUniforms.color, 0.4, 0.45, 0.5, 0.7);
     gl.bindVertexArray(this.trackVAO);
     gl.lineWidth(1.0);
     gl.drawArrays(gl.LINE_STRIP, 0, this.trackVertexCount);
 
-    // Start line (brighter)
+    // --- Draw start line ---
     gl.uniform4f(this.trackUniforms.color, 0.9, 0.9, 0.2, 0.8);
     gl.bindVertexArray(this.startLineVAO);
     gl.lineWidth(1.0);
@@ -344,13 +433,16 @@ export class WebGLRenderer {
     const gl = this.gl;
     gl.deleteProgram(this.particleProgram);
     gl.deleteProgram(this.trackProgram);
+    gl.deleteProgram(this.surfaceProgram);
     gl.deleteVertexArray(this.particleVAO);
     gl.deleteVertexArray(this.trackVAO);
+    gl.deleteVertexArray(this.surfaceVAO);
     gl.deleteVertexArray(this.startLineVAO);
     gl.deleteBuffer(this.quadVBO);
     gl.deleteBuffer(this.positionVBO);
     gl.deleteBuffer(this.velocityVBO);
     gl.deleteBuffer(this.trackVBO);
+    gl.deleteBuffer(this.surfaceVBO);
     gl.deleteBuffer(this.startLineVBO);
   }
 }

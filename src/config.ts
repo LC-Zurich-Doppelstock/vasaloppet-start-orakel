@@ -1,15 +1,15 @@
 import type { SimulationConfig } from './types';
 
 /**
- * Default simulation configuration for Phase 1.
- * Flat rectangular track, ~1000 particles.
+ * Default simulation configuration.
+ * Speed distribution: uniform between desiredSpeedMin and desiredSpeedMax.
  */
 export const DEFAULT_CONFIG: SimulationConfig = {
   // Particles
   particleCount: 1000,
   particleRadius: 0.5,             // 0.5m personal space radius
-  desiredSpeedMean: 5.0,           // ~5 m/s (~18 km/h, moderate XC ski speed)
-  desiredSpeedStdDev: 1.0,         // ±1 m/s standard deviation
+  desiredSpeedMin: 3.0,            // ~3 m/s (~10.8 km/h, slower skiers)
+  desiredSpeedMax: 7.0,            // ~7 m/s (~25.2 km/h, faster skiers)
 
   // Forces
   propulsionStrength: 8.0,         // how aggressively skiers reach desired speed
@@ -22,19 +22,14 @@ export const DEFAULT_CONFIG: SimulationConfig = {
   physicsTimestep: 1 / 120,        // 120 Hz physics
   simulationSpeed: 1.0,            // real-time
 
-  // Track (Phase 1: flat rectangle representing the first 1500m straight)
-  trackLength: 2000,               // 2000m long
-  trackWidth: 60,                  // 60m wide (50 tracks × 1.2m)
+  // Track
+  trackLength: 1070,               // ~1070m race track
+  trackWidth: 60,                  // 60m wide at start (50 tracks × 1.2m)
 };
 
 /**
- * Box-Muller transform: generate a normally distributed random number.
+ * Generate a uniformly distributed random speed between min and max.
  */
-export function gaussianRandom(mean: number, stdDev: number): number {
-  let u1 = 0;
-  let u2 = 0;
-  while (u1 === 0) u1 = Math.random();
-  while (u2 === 0) u2 = Math.random();
-  const z = Math.sqrt(-2.0 * Math.log(u1)) * Math.cos(2.0 * Math.PI * u2);
-  return mean + z * stdDev;
+export function uniformRandomSpeed(min: number, max: number): number {
+  return min + Math.random() * (max - min);
 }

@@ -13,7 +13,7 @@ import { PhysicsEngine } from './engine';
  * - Main sends 'pause' → worker pauses
  * - Main sends 'reset' → worker resets with new count + buffers
  * - Main sends 'setSpeed' → worker adjusts sim speed
- * - Worker sends 'frame' each physics tick with stats
+ * - Worker sends 'frame' each physics tick with stats (including activeCount)
  */
 
 let engine: PhysicsEngine | null = null;
@@ -44,6 +44,7 @@ function physicsLoop(): void {
       simulationTime: engine.simulationTime,
       avgSpeed: engine.getAverageSpeed(),
       count: engine.particles.count,
+      activeCount: engine.particles.activeCount,
     });
   }
 

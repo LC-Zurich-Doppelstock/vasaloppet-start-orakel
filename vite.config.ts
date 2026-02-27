@@ -1,6 +1,7 @@
 import { defineConfig } from 'vite';
 
 export default defineConfig({
+  base: '/vasaloppet-start-orakel/',
   server: {
     headers: {
       // Required for SharedArrayBuffer

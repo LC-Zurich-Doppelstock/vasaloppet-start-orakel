@@ -44,8 +44,8 @@ class Simulation {
     this.renderer = new WebGLRenderer(canvas);
     this.renderer.setTrack(this.track);
 
-    // Initialize camera
-    this.camera = new Camera(-100, 0, 0.15);
+    // Initialize camera — center near start area, zoomed to see corral zone
+    this.camera = new Camera(-100, 0, 0.25);
     this.camera.attachToCanvas(canvas);
 
     // Allocate shared buffers

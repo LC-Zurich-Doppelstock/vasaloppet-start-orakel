@@ -86,8 +86,15 @@ export class UIControls {
 
   /**
    * Update the stats display. Call once per frame.
+   * @param totalCount - optional total count (when different from activeCount due to exits)
    */
-  updateStats(simTime: number, avgSpeed: number, particleCount: number, timestamp: number): void {
+  updateStats(
+    simTime: number,
+    avgSpeed: number,
+    activeCount: number,
+    timestamp: number,
+    totalCount?: number,
+  ): void {
     this.frameCount++;
     this.fpsAccumulator += timestamp - this.lastFpsUpdate;
     this.lastFpsUpdate = timestamp;
@@ -102,6 +109,12 @@ export class UIControls {
     this.statTime.textContent = `${simTime.toFixed(1)}s`;
     this.statFps.textContent = `${this.currentFps}`;
     this.statAvgSpeed.textContent = `${avgSpeed.toFixed(1)} m/s`;
-    this.statCount.textContent = `${particleCount}`;
+
+    // Show active/total if skiers have exited
+    if (totalCount !== undefined && totalCount !== activeCount) {
+      this.statCount.textContent = `${activeCount} / ${totalCount}`;
+    } else {
+      this.statCount.textContent = `${activeCount}`;
+    }
   }
 }

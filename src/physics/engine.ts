@@ -7,9 +7,9 @@ import { applyPropulsion, applyRepulsionFlat, applyBoundary, applyDamping } from
 /**
  * Physics engine: manages particle state and runs the simulation loop.
  * 
- * Phase 2: Optimized for 10k+ particles.
- * - Uses flat typed-array neighbor buffer (zero GC pressure)
- * - Designed to run inside a Web Worker
+ * Phase 3: Updated for curved track geometry.
+ * - Particles initialized along curved corral zone
+ * - Forces use local track direction and slope
  */
 export class PhysicsEngine {
   readonly config: SimulationConfig;
@@ -48,19 +48,21 @@ export class PhysicsEngine {
   }
 
   /**
-   * Place particles in the start zone (corrals behind start line).
+   * Place particles in the corral zone on the curved track.
+   * The corral zone extends from distance=-500m to distance=0 (start line).
    */
   private initializeParticles(): void {
     const { config, particles, track } = this;
     const n = config.particleCount;
 
-    const corralDepth = Math.min(500, Math.max(50, n * 2 / config.trackWidth));
-    const corralStartX = -corralDepth;
-    const corralEndX = 0;
+    // Scale corral depth based on particle count to avoid overpacking
+    const corralDepth = Math.min(500, Math.max(50, n * 2 / 60)); // ~60m wide in corral zone
 
     for (let i = 0; i < n; i++) {
-      particles.positions[i * 2] = corralStartX + Math.random() * (corralEndX - corralStartX);
-      particles.positions[i * 2 + 1] = track.minY + Math.random() * track.width;
+      // Get a random position in the corral zone using the track geometry
+      const pos = track.getRandomCorralPosition(-corralDepth, 0);
+      particles.positions[i * 2] = pos.x;
+      particles.positions[i * 2 + 1] = pos.y;
 
       particles.velocities[i * 2] = 0;
       particles.velocities[i * 2 + 1] = 0;

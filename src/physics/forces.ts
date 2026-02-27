@@ -4,19 +4,25 @@ import type { Track } from './track';
 /**
  * Force functions for the particle simulation.
  * 
- * Phase 2: Optimized for 10k+ particles.
- * - All force functions write directly into acceleration arrays.
- * - Repulsion uses flat Int32Array neighbor buffer (zero allocation).
- * - Hot loops minimized: no object creation, no function calls.
+ * Phase 3: Updated for curved track geometry.
+ * - Propulsion follows local track direction (not always +x)
+ * - Slope effect reduces/increases effective desired speed
+ * - Boundary force uses Track.projectOnCenterline() for curved boundaries
  */
 
 /**
  * Self-propulsion: drives each particle toward its desired speed
- * along the track forward direction.
+ * along the local track forward direction.
  * 
- * For Phase 1/2 (flat straight track), forward is always +x,
- * so we inline it instead of calling track.getForwardDirection().
+ * Phase 3: Uses track.projectOnCenterline() to get local forward direction
+ * and grade for slope effects.
+ * 
+ * Slope effect: uphill reduces effective desired speed, downhill increases it.
+ * Formula: effectiveSpeed = desiredSpeed * (1 - slopeEffect * grade)
+ * A 20% grade with slopeEffect=3.0 would cut speed by 60%.
  */
+const SLOPE_EFFECT = 3.0; // multiplier for grade's effect on speed
+
 export function applyPropulsion(
   positions: Float32Array,
   velocities: Float32Array,
@@ -24,17 +30,30 @@ export function applyPropulsion(
   accels: Float32Array,
   count: number,
   config: SimulationConfig,
-  _track: Track,
+  track: Track,
 ): void {
   const strength = config.propulsionStrength;
 
-  // Phase 1/2: forward direction is always (1, 0)
-  // So targetVx = desiredSpeed, targetVy = 0
   for (let i = 0; i < count; i++) {
     const i2 = i * 2;
-    const desSpeed = desiredSpeeds[i];
-    accels[i2] += strength * (desSpeed - velocities[i2]);
-    accels[i2 + 1] += strength * (0 - velocities[i2 + 1]);
+    const px = positions[i2];
+    const py = positions[i2 + 1];
+
+    // Get local track info
+    const proj = track.projectOnCenterline(px, py);
+    const fwdX = proj.forwardX;
+    const fwdY = proj.forwardY;
+    const grade = proj.grade;
+
+    // Slope-adjusted desired speed
+    const desSpeed = desiredSpeeds[i] * Math.max(0.1, 1 - SLOPE_EFFECT * grade);
+
+    // Target velocity along local forward direction
+    const targetVx = fwdX * desSpeed;
+    const targetVy = fwdY * desSpeed;
+
+    accels[i2]     += strength * (targetVx - velocities[i2]);
+    accels[i2 + 1] += strength * (targetVy - velocities[i2 + 1]);
   }
 }
 
@@ -43,6 +62,8 @@ export function applyPropulsion(
  * 
  * F_rep = repulsionStrength * (1 - dist/repulsionRadius)^2 * normal
  * Only applied when dist < repulsionRadius.
+ * 
+ * (Unchanged from Phase 2 — no track dependency)
  */
 export function applyRepulsionFlat(
   positions: Float32Array,
@@ -93,10 +114,10 @@ export function applyRepulsionFlat(
 }
 
 /**
- * Track boundary enforcement: pushes particles back onto the track.
+ * Track boundary enforcement: pushes particles back onto the curved track.
  * 
- * Phase 2: inlined boundary math for the rectangular track to avoid
- * object allocation from getBoundaryInfo().
+ * Phase 3: Uses track.projectOnCenterline() to get lateral offset and 
+ * local boundary distances for the curved track with variable width.
  */
 export function applyBoundary(
   positions: Float32Array,
@@ -107,50 +128,79 @@ export function applyBoundary(
 ): void {
   const strength = config.boundaryStrength;
   const margin = config.particleRadius * 2;
-  const minX = track.minX;
-  const maxX = track.maxX;
-  const minY = track.minY;
-  const maxY = track.maxY;
 
   for (let i = 0; i < count; i++) {
     const i2 = i * 2;
-    let px = positions[i2];
-    let py = positions[i2 + 1];
+    const px = positions[i2];
+    const py = positions[i2 + 1];
 
-    // Left boundary (minY)
-    const dLeft = py - minY;
+    const proj = track.projectOnCenterline(px, py);
+    const { lateralOffset, halfWidth, forwardX, forwardY } = proj;
+
+    // Perpendicular (left-pointing)
+    const perpX = -forwardY;
+    const perpY = forwardX;
+
+    // Distance to left boundary (positive = inside)
+    const dLeft = halfWidth - lateralOffset;
+    // Distance to right boundary (positive = inside)
+    const dRight = halfWidth + lateralOffset;
+
+    // Push away from left boundary (push right = -perp direction)
     if (dLeft < margin) {
-      accels[i2 + 1] += strength * (margin - dLeft);
+      const push = strength * (margin - dLeft);
+      accels[i2]     -= perpX * push;
+      accels[i2 + 1] -= perpY * push;
     }
 
-    // Right boundary (maxY)
-    const dRight = maxY - py;
+    // Push away from right boundary (push left = +perp direction)
     if (dRight < margin) {
-      accels[i2 + 1] -= strength * (margin - dRight);
+      const push = strength * (margin - dRight);
+      accels[i2]     += perpX * push;
+      accels[i2 + 1] += perpY * push;
     }
 
-    // Back boundary (minX)
-    const dBack = px - minX;
-    if (dBack < margin) {
-      accels[i2] += strength * (margin - dBack);
+    // Also handle front/back boundaries of the track
+    // Use the centerline distance for longitudinal clamping
+    const centerIdx = proj.centerIdx;
+    const dist = track.cdist[centerIdx];
+    const minDist = track.cdist[0];
+    const maxDist = track.cdist[track.n - 1];
+
+    // Back boundary (near corrals)
+    if (centerIdx <= 2) {
+      const dBack = dist - minDist;
+      if (dBack < margin) {
+        // Push forward (in local forward direction)
+        const push = strength * (margin - dBack);
+        accels[i2]     += forwardX * push;
+        accels[i2 + 1] += forwardY * push;
+      }
     }
 
-    // Front boundary (maxX)
-    const dFront = maxX - px;
-    if (dFront < margin) {
-      accels[i2] -= strength * (margin - dFront);
+    // Front boundary (end of track)
+    if (centerIdx >= track.n - 3) {
+      const dFront = maxDist - dist;
+      if (dFront < margin) {
+        // Push backward (against forward direction)
+        const push = strength * (margin - dFront);
+        accels[i2]     -= forwardX * push;
+        accels[i2 + 1] -= forwardY * push;
+      }
     }
 
-    // Hard clamp
-    if (px < minX + 0.1 || px > maxX - 0.1 || py < minY + 0.1 || py > maxY - 0.1) {
-      positions[i2] = Math.max(minX + 0.1, Math.min(maxX - 0.1, px));
-      positions[i2 + 1] = Math.max(minY + 0.1, Math.min(maxY - 0.1, py));
+    // Hard clamp: if way outside, teleport back to just inside the boundary
+    if (Math.abs(lateralOffset) > halfWidth + 2) {
+      const clampedOffset = Math.sign(lateralOffset) * (halfWidth * 0.85);
+      positions[i2]     = track.cx[centerIdx] + perpX * clampedOffset;
+      positions[i2 + 1] = track.cy[centerIdx] + perpY * clampedOffset;
     }
   }
 }
 
 /**
  * Apply velocity damping to all particles.
+ * (Unchanged from Phase 2)
  */
 export function applyDamping(
   velocities: Float32Array,

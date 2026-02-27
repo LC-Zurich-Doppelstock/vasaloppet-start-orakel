@@ -15,17 +15,19 @@ in vec2 a_quadPos;
 // Per-instance (particle data)
 in vec2 a_position;
 in vec2 a_velocity;
+in float a_corralId;
 
 uniform mat4 u_viewProj;
 uniform float u_pointSize;  // world-space radius
 
 out vec2 v_localPos;
 out float v_speed;
+out float v_corralId;
 
 void main() {
-  // Compute speed for coloring
   v_speed = length(a_velocity);
   v_localPos = a_quadPos;
+  v_corralId = a_corralId;
 
   // Billboard quad in world space
   vec2 worldPos = a_position + a_quadPos * u_pointSize;
@@ -38,24 +40,58 @@ precision highp float;
 
 in vec2 v_localPos;
 in float v_speed;
+in float v_corralId;
+
+uniform int u_colorMode; // 0 = corral/start group, 1 = speed
 
 out vec4 fragColor;
 
-void main() {
-  // Circular particle: discard outside radius
-  float dist = length(v_localPos);
-  if (dist > 1.0) discard;
+// 10-color palette for corrals (front=warm, back=cool)
+vec3 getCorralColor(float id) {
+  float t = clamp(id / 9.0, 0.0, 1.0);
+  vec3 color;
+  if (t < 0.167) {
+    color = mix(vec3(1.0, 0.2, 0.2), vec3(1.0, 0.55, 0.1), t / 0.167);
+  } else if (t < 0.333) {
+    color = mix(vec3(1.0, 0.55, 0.1), vec3(1.0, 0.85, 0.1), (t - 0.167) / 0.167);
+  } else if (t < 0.5) {
+    color = mix(vec3(1.0, 0.85, 0.1), vec3(0.3, 0.85, 0.3), (t - 0.333) / 0.167);
+  } else if (t < 0.667) {
+    color = mix(vec3(0.3, 0.85, 0.3), vec3(0.2, 0.8, 0.8), (t - 0.5) / 0.167);
+  } else if (t < 0.833) {
+    color = mix(vec3(0.2, 0.8, 0.8), vec3(0.3, 0.4, 0.9), (t - 0.667) / 0.167);
+  } else {
+    color = mix(vec3(0.3, 0.4, 0.9), vec3(0.6, 0.3, 0.9), (t - 0.833) / 0.167);
+  }
+  return color;
+}
 
-  // Smooth edge
-  float alpha = 1.0 - smoothstep(0.7, 1.0, dist);
-
-  // Color by speed: blue (slow) -> green (medium) -> red (fast)
-  float t = clamp(v_speed / 8.0, 0.0, 1.0);
+// Speed coloring: blue (slow) -> green (medium) -> red (fast)
+vec3 getSpeedColor(float speed) {
+  float t = clamp(speed / 8.0, 0.0, 1.0);
   vec3 color;
   if (t < 0.5) {
     color = mix(vec3(0.2, 0.4, 0.9), vec3(0.2, 0.8, 0.3), t * 2.0);
   } else {
     color = mix(vec3(0.2, 0.8, 0.3), vec3(0.9, 0.2, 0.2), (t - 0.5) * 2.0);
+  }
+  return color;
+}
+
+void main() {
+  float dist = length(v_localPos);
+  if (dist > 1.0) discard;
+
+  float alpha = 1.0 - smoothstep(0.7, 1.0, dist);
+
+  vec3 color;
+  if (u_colorMode == 1) {
+    color = getSpeedColor(v_speed);
+  } else {
+    color = getCorralColor(v_corralId);
+    // Slightly brighten faster-moving particles
+    float speedFactor = clamp(v_speed / 6.0, 0.0, 1.0);
+    color = mix(color * 0.7, color, speedFactor);
   }
 
   fragColor = vec4(color, alpha * 0.85);
@@ -109,7 +145,6 @@ in float v_elevation;
 out vec4 fragColor;
 
 void main() {
-  // Darker base color, gets slightly lighter with elevation
   float t = clamp(v_elevation / 60.0, 0.0, 1.0);
   vec3 color = mix(vec3(0.15, 0.17, 0.22), vec3(0.22, 0.25, 0.32), t);
   fragColor = vec4(color, 0.8);
@@ -166,10 +201,15 @@ export class WebGLRenderer {
   private quadVBO: WebGLBuffer;
   private positionVBO: WebGLBuffer;
   private velocityVBO: WebGLBuffer;
+  private corralIdVBO: WebGLBuffer;
   private particleUniforms: {
     viewProj: WebGLUniformLocation;
     pointSize: WebGLUniformLocation;
+    colorMode: WebGLUniformLocation;
   };
+
+  /** 0 = corral/start group, 1 = speed */
+  colorMode: number = 0;
 
   // Track outline rendering
   private trackProgram: WebGLProgram;
@@ -194,7 +234,12 @@ export class WebGLRenderer {
   private startLineVAO: WebGLVertexArrayObject;
   private startLineVBO: WebGLBuffer;
 
-  constructor(canvas: HTMLCanvasElement) {
+  // Corral boundary lines
+  private corralLinesVAO: WebGLVertexArrayObject;
+  private corralLinesVBO: WebGLBuffer;
+  private corralLinesVertexCount: number = 0;
+
+  constructor(canvas: HTMLCanvasElement, track: Track) {
     this.canvas = canvas;
     const gl = canvas.getContext('webgl2', {
       antialias: true,
@@ -213,6 +258,7 @@ export class WebGLRenderer {
     this.particleUniforms = {
       viewProj: gl.getUniformLocation(this.particleProgram, 'u_viewProj')!,
       pointSize: gl.getUniformLocation(this.particleProgram, 'u_pointSize')!,
+      colorMode: gl.getUniformLocation(this.particleProgram, 'u_colorMode')!,
     };
 
     // Unit quad (two triangles forming a [-1,1] square)
@@ -248,6 +294,14 @@ export class WebGLRenderer {
     gl.enableVertexAttribArray(aVelocity);
     gl.vertexAttribPointer(aVelocity, 2, gl.FLOAT, false, 0, 0);
     gl.vertexAttribDivisor(aVelocity, 1); // per instance
+
+    // Corral ID VBO (per-instance, float)
+    this.corralIdVBO = gl.createBuffer()!;
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.corralIdVBO);
+    const aCorralId = gl.getAttribLocation(this.particleProgram, 'a_corralId');
+    gl.enableVertexAttribArray(aCorralId);
+    gl.vertexAttribPointer(aCorralId, 1, gl.FLOAT, false, 0, 0);
+    gl.vertexAttribDivisor(aCorralId, 1); // per instance
 
     gl.bindVertexArray(null);
 
@@ -295,23 +349,34 @@ export class WebGLRenderer {
     gl.enableVertexAttribArray(aStartPos);
     gl.vertexAttribPointer(aStartPos, 2, gl.FLOAT, false, 0, 0);
     gl.bindVertexArray(null);
+
+    // Corral boundary lines VAO (reuses track program)
+    this.corralLinesVAO = gl.createVertexArray()!;
+    gl.bindVertexArray(this.corralLinesVAO);
+    this.corralLinesVBO = gl.createBuffer()!;
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.corralLinesVBO);
+    const aCorralLinePos = gl.getAttribLocation(this.trackProgram, 'a_position');
+    gl.enableVertexAttribArray(aCorralLinePos);
+    gl.vertexAttribPointer(aCorralLinePos, 2, gl.FLOAT, false, 0, 0);
+    gl.bindVertexArray(null);
+
+    // Upload track geometry
+    this.setTrack(track);
   }
 
   /**
-   * Upload track geometry (boundaries, surface, start line).
+   * Upload track geometry (boundaries, surface, start line, corral lines).
    */
   setTrack(track: Track): void {
     const gl = this.gl;
 
     // --- Track outline ---
-    // Left boundary forward, then right boundary backward (closed loop)
     const outline = track.getBoundaryPoints();
     const outlineData = new Float32Array((outline.length + 1) * 2);
     for (let i = 0; i < outline.length; i++) {
       outlineData[i * 2] = outline[i].x;
       outlineData[i * 2 + 1] = outline[i].y;
     }
-    // Close the loop
     outlineData[outline.length * 2] = outline[0].x;
     outlineData[outline.length * 2 + 1] = outline[0].y;
     this.trackVertexCount = outline.length + 1;
@@ -320,20 +385,16 @@ export class WebGLRenderer {
     gl.bufferData(gl.ARRAY_BUFFER, outlineData, gl.STATIC_DRAW);
 
     // --- Track surface (triangle strip between left and right boundaries) ---
-    // For each centerline point, we have a left and right boundary point
-    // Create a triangle strip: L0, R0, L1, R1, L2, R2, ...
     const n = track.n;
-    const surfaceData = new Float32Array(n * 2 * 3); // 2 verts per point, 3 floats per vert (x, y, elev)
+    const surfaceData = new Float32Array(n * 2 * 3);
     for (let i = 0; i < n; i++) {
       const li = track.leftBoundary[i];
       const ri = track.rightBoundary[i];
       const elev = track.celev[i];
 
-      // Left vertex
       surfaceData[i * 6]     = li.x;
       surfaceData[i * 6 + 1] = li.y;
       surfaceData[i * 6 + 2] = elev;
-      // Right vertex
       surfaceData[i * 6 + 3] = ri.x;
       surfaceData[i * 6 + 4] = ri.y;
       surfaceData[i * 6 + 5] = elev;
@@ -351,6 +412,34 @@ export class WebGLRenderer {
     ]);
     gl.bindBuffer(gl.ARRAY_BUFFER, this.startLineVBO);
     gl.bufferData(gl.ARRAY_BUFFER, startLineData, gl.STATIC_DRAW);
+
+    // --- Corral boundary lines ---
+    // 10 corrals, each 50m deep. Boundaries at x = -50, -100, -150, ..., -500
+    // Each boundary is a line across the full corral width (60m)
+    // These are in the corral zone which is straight along +x, so each line
+    // goes from (dist, -halfW) to (dist, +halfW) where halfW = 30
+    const numCorrals = 10;
+    const corralDepth = 50;
+    const halfW = 30;
+    const corralLineData: number[] = [];
+    for (let c = 1; c <= numCorrals; c++) {
+      const dist = -c * corralDepth;
+      // Find the boundary endpoints at this distance along centerline
+      const idx = track.getIndexAtDistance(dist);
+      const angle = track.cangle[idx];
+      const perpX = -Math.sin(angle);
+      const perpY = Math.cos(angle);
+      const cx = track.cx[idx];
+      const cy = track.cy[idx];
+      const w = track.cwidth[idx] / 2;
+
+      corralLineData.push(cx + perpX * w, cy + perpY * w);
+      corralLineData.push(cx - perpX * w, cy - perpY * w);
+    }
+    this.corralLinesVertexCount = corralLineData.length / 2;
+
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.corralLinesVBO);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(corralLineData), gl.STATIC_DRAW);
   }
 
   /**
@@ -374,7 +463,7 @@ export class WebGLRenderer {
   /**
    * Render a frame.
    */
-  render(particles: ParticleSystem, camera: Camera): void {
+  render(particles: ParticleSystem, camera: Camera, corralIds?: Uint8Array): void {
     const gl = this.gl;
 
     this.resize();
@@ -401,6 +490,13 @@ export class WebGLRenderer {
     gl.lineWidth(1.0);
     gl.drawArrays(gl.LINE_STRIP, 0, this.trackVertexCount);
 
+    // --- Draw corral boundary lines ---
+    if (this.corralLinesVertexCount > 0) {
+      gl.uniform4f(this.trackUniforms.color, 0.5, 0.5, 0.3, 0.4);
+      gl.bindVertexArray(this.corralLinesVAO);
+      gl.drawArrays(gl.LINES, 0, this.corralLinesVertexCount);
+    }
+
     // --- Draw start line ---
     gl.uniform4f(this.trackUniforms.color, 0.9, 0.9, 0.2, 0.8);
     gl.bindVertexArray(this.startLineVAO);
@@ -410,7 +506,8 @@ export class WebGLRenderer {
     // --- Draw particles ---
     gl.useProgram(this.particleProgram);
     gl.uniformMatrix4fv(this.particleUniforms.viewProj, false, vpMatrix);
-    gl.uniform1f(this.particleUniforms.pointSize, 0.5); // world-space radius
+    gl.uniform1f(this.particleUniforms.pointSize, 0.5);
+    gl.uniform1i(this.particleUniforms.colorMode, this.colorMode);
 
     // Upload particle positions
     gl.bindBuffer(gl.ARRAY_BUFFER, this.positionVBO);
@@ -419,6 +516,16 @@ export class WebGLRenderer {
     // Upload particle velocities
     gl.bindBuffer(gl.ARRAY_BUFFER, this.velocityVBO);
     gl.bufferData(gl.ARRAY_BUFFER, particles.velocities, gl.DYNAMIC_DRAW);
+
+    // Upload corral IDs as float array
+    if (corralIds && corralIds.length >= particles.count) {
+      const corralFloats = new Float32Array(particles.count);
+      for (let i = 0; i < particles.count; i++) {
+        corralFloats[i] = corralIds[i];
+      }
+      gl.bindBuffer(gl.ARRAY_BUFFER, this.corralIdVBO);
+      gl.bufferData(gl.ARRAY_BUFFER, corralFloats, gl.DYNAMIC_DRAW);
+    }
 
     // Draw instanced quads
     gl.bindVertexArray(this.particleVAO);
@@ -438,11 +545,14 @@ export class WebGLRenderer {
     gl.deleteVertexArray(this.trackVAO);
     gl.deleteVertexArray(this.surfaceVAO);
     gl.deleteVertexArray(this.startLineVAO);
+    gl.deleteVertexArray(this.corralLinesVAO);
     gl.deleteBuffer(this.quadVBO);
     gl.deleteBuffer(this.positionVBO);
     gl.deleteBuffer(this.velocityVBO);
+    gl.deleteBuffer(this.corralIdVBO);
     gl.deleteBuffer(this.trackVBO);
     gl.deleteBuffer(this.surfaceVBO);
     gl.deleteBuffer(this.startLineVBO);
+    gl.deleteBuffer(this.corralLinesVBO);
   }
 }

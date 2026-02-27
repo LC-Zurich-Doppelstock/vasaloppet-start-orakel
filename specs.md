@@ -45,7 +45,7 @@ Each skier is a **circular particle** with:
 
 - **Position** (x, y) — on 2D track surface
 - **Velocity** (vx, vy) — current movement vector
-- **Desired speed** — individual target speed (Gaussian distribution around a configurable mean)
+- **Desired speed** — individual target speed (uniform distribution between configurable min and max)
 - **Radius** — collision / personal space radius (~0.5m)
 
 ### Forces
@@ -76,16 +76,20 @@ The track is defined as a 2D surface:
 - **Elevation**: Height value at each centerline point (for slope-based speed effects)
 - **Boundaries**: Derived from centerline + width; enforced via penalty forces
 
-### Track Plan — First 2km
+### Track Plan — First ~1km
 
-Total distance: **2,000m** | Total elevation gain: **+60m**
+Total race distance: **~1,070m** (+ 500m corral zone + 100m numerical extension) | Total elevation gain: **+62m**
+
+**Slope transitions** between segments are gradual: grade is smoothly interpolated over a 30m transition zone at each segment boundary to avoid abrupt slope changes.
+
+**Skier removal**: Skiers reaching the end of the track (the 100m extension) leave the simulation permanently.
 
 ```
          START LINE (x=0)
          ║                          ║
          ║   50 tracks (60m wide)   ║
          ║                          ║
-         ║  Seg 1: 1500m flat       ║
+         ║  Seg 1: 500m flat        ║
          ║  straight, 0% grade      ║
          ║  elevation: 0m → 0m      ║
          ║                          ║
@@ -95,33 +99,39 @@ Total distance: **2,000m** | Total elevation gain: **+60m**
                     ║  5% grade, 0m → +10m
                     ║  30 tracks (36m wide)
                     ║
-                    ║  Seg 3: 200m
+                    ║  Seg 3: 150m
                     ║  straight, steep uphill
-                    ║  20% grade, +10m → +50m
+                    ║  20% grade, +10m → +40m
                     ║  20 tracks (24m wide)
                     ║
-                    ╚═══╗  Seg 4: 50m
+                    ╚═══╗  Seg 4: 70m
                         ║  gentle right bend (60°)
-                        ║  10% grade, +50m → +55m
+                        ║  10% grade, +40m → +47m
                         ║  15 tracks (18m wide)
                    ╔════╝
                    ║  Seg 5: 50m
                    ║  sharp left turn (150°)
-                   ║  10% grade, +55m → +60m
+                   ║  10% grade, +47m → +52m
                    ║  8 tracks (9.6m wide)
                    ║
-                   ↑ (continues...)
+                   ║  Seg 6: 100m (extension)
+                   ║  straight, 10% grade
+                   ║  +52m → +62m
+                   ║  8 tracks (9.6m wide)
+                   ║
+                   ↑ (skiers exit here)
 ```
 
 | Segment | Description | Length | Grade | Elev. start | Elev. end | Tracks | Width |
 | ------- | ------------------------------- | ------ | ----- | ----------- | --------- | ------ | ----- |
-| 1 | Flat, straight | 1500m | 0% | 0m | 0m | 50 | 60.0m |
+| 1 | Flat, straight | 500m | 0% | 0m | 0m | 50 | 60.0m |
 | 2 | Light right bend (60°), uphill | 200m | 5% | 0m | +10m | 30 | 36.0m |
-| 3 | Straight, steep uphill | 200m | 20% | +10m | +50m | 20 | 24.0m |
-| 4 | Gentle right bend (60°), uphill | 50m | 10% | +50m | +55m | 15 | 18.0m |
-| 5 | Sharp left turn (150°), uphill | 50m | 10% | +55m | +60m | 8 | 9.6m |
+| 3 | Straight, steep uphill | 150m | 20% | +10m | +40m | 20 | 24.0m |
+| 4 | Gentle right bend (60°), uphill | 70m | 10% | +40m | +47m | 15 | 18.0m |
+| 5 | Sharp left turn (150°), uphill | 50m | 10% | +47m | +52m | 8 | 9.6m |
+| 6 | Extension (numerical buffer) | 100m | 10% | +52m | +62m | 8 | 9.6m |
 
-**Key bottleneck**: Track narrows from 60m (50 tracks) to 9.6m (8 tracks) over 500m while climbing 60m. This 6:1 compression ratio combined with the steep grade is the primary source of congestion.
+**Key bottleneck**: Track narrows from 60m (50 tracks) to 9.6m (8 tracks) over 470m while climbing 52m. This 6:1 compression ratio combined with the steep grade is the primary source of congestion.
 
 ### Width Transitions
 
@@ -265,8 +275,8 @@ interface SimulationConfig {
   // Particles
   particleCount: number;          // total number of skiers
   particleRadius: number;         // collision/personal space radius (meters)
-  desiredSpeedMean: number;       // mean desired speed (m/s)
-  desiredSpeedStdDev: number;     // std deviation of desired speed
+  desiredSpeedMin: number;         // min desired speed (m/s)
+  desiredSpeedMax: number;         // max desired speed (m/s)
 
   // Forces
   propulsionStrength: number;     // how aggressively particles reach desired speed

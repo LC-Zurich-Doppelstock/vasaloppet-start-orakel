@@ -1,5 +1,5 @@
 import type { MainToWorkerMessage, WorkerToMainMessage, ParticleSystem } from './types';
-import { SimState } from './types';
+import { SimState, RacePhase } from './types';
 import { DEFAULT_CONFIG } from './config';
 import { Track } from './physics/track';
 import { WebGLRenderer } from './renderer/webgl-renderer';
@@ -8,10 +8,12 @@ import { UIControls } from './ui/controls';
 
 /**
  * Main application entry point.
- * 
+ *
  * Physics runs in a Web Worker.
  * Position/velocity data is shared via SharedArrayBuffer (zero-copy).
  * Main thread only handles rendering + UI.
+ *
+ * Phase 4: Corral system, pre-start jostling, mass start.
  */
 class Simulation {
   private renderer: WebGLRenderer;
@@ -20,15 +22,16 @@ class Simulation {
   private track: Track;
   private worker: Worker;
 
-  // Shared buffers between main thread and worker
   private positionBuffer!: SharedArrayBuffer;
   private velocityBuffer!: SharedArrayBuffer;
+  private corralIdBuffer!: SharedArrayBuffer;
   private particles!: ParticleSystem;
+  private corralIds!: Uint8Array;
 
   private state: SimState = SimState.RUNNING;
+  private racePhase: RacePhase = RacePhase.PRE_START;
   private animationFrameId: number = 0;
 
-  // Stats from worker
   private simulationTime: number = 0;
   private avgSpeed: number = 0;
   private particleCount: number;
@@ -40,20 +43,15 @@ class Simulation {
     this.activeCount = config.particleCount;
     this.track = new Track(config);
 
-    // Initialize renderer
     const canvas = document.getElementById('simulation-canvas') as HTMLCanvasElement;
     if (!canvas) throw new Error('Canvas element not found');
-    this.renderer = new WebGLRenderer(canvas);
-    this.renderer.setTrack(this.track);
+    this.renderer = new WebGLRenderer(canvas, this.track);
 
-    // Initialize camera — center near start area, zoomed to see corral zone
     this.camera = new Camera(-100, 0, 0.25);
     this.camera.attachToCanvas(canvas);
 
-    // Allocate shared buffers
     this.allocateBuffers(config.particleCount);
 
-    // Create physics worker
     this.worker = new Worker(
       new URL('./physics/worker.ts', import.meta.url),
       { type: 'module' },
@@ -63,7 +61,6 @@ class Simulation {
       const msg = e.data;
       switch (msg.type) {
         case 'ready':
-          // Worker is initialized, start if we should be running
           if (this.state === SimState.RUNNING) {
             this.sendWorker({ type: 'start' });
           }
@@ -73,19 +70,19 @@ class Simulation {
           this.avgSpeed = msg.avgSpeed;
           this.particleCount = msg.count;
           this.activeCount = msg.activeCount;
+          this.racePhase = msg.racePhase;
           break;
       }
     };
 
-    // Initialize worker with config + shared buffers
     this.sendWorker({
       type: 'init',
       config,
       positionBuffer: this.positionBuffer,
       velocityBuffer: this.velocityBuffer,
+      corralIdBuffer: this.corralIdBuffer,
     });
 
-    // Initialize UI
     this.ui = new UIControls();
     this.ui.onStateChange = (state) => {
       this.state = state;
@@ -103,32 +100,38 @@ class Simulation {
       this.allocateBuffers(count);
       this.particleCount = count;
       this.activeCount = count;
+      this.racePhase = RacePhase.PRE_START;
       this.sendWorker({
         type: 'reset',
         count,
         positionBuffer: this.positionBuffer,
         velocityBuffer: this.velocityBuffer,
+        corralIdBuffer: this.corralIdBuffer,
       });
     };
+    this.ui.onStartRace = () => {
+      this.sendWorker({ type: 'startRace' });
+    };
+    this.ui.onColorModeChange = (mode) => {
+      this.renderer.colorMode = mode;
+    };
 
-    // Start render loop
     this.renderLoop(performance.now());
   }
 
-  /**
-   * Allocate SharedArrayBuffers for position and velocity data.
-   */
   private allocateBuffers(count: number): void {
-    // Float32: 4 bytes per component, 2 components (x, y) per particle
     this.positionBuffer = new SharedArrayBuffer(count * 2 * 4);
     this.velocityBuffer = new SharedArrayBuffer(count * 2 * 4);
+    this.corralIdBuffer = new SharedArrayBuffer(count); // 1 byte per particle
+
+    this.corralIds = new Uint8Array(this.corralIdBuffer);
 
     this.particles = {
       count,
       activeCount: count,
       positions: new Float32Array(this.positionBuffer),
       velocities: new Float32Array(this.velocityBuffer),
-      desiredSpeeds: new Float32Array(0), // not needed on main thread
+      desiredSpeeds: new Float32Array(0),
       radii: new Float32Array(0),
     };
   }
@@ -137,26 +140,21 @@ class Simulation {
     this.worker.postMessage(msg);
   }
 
-  /**
-   * Render loop: runs at display refresh rate via requestAnimationFrame.
-   */
-  private renderLoop = (timestamp: number): void => {
+  private renderLoop = (_timestamp: number): void => {
     this.animationFrameId = requestAnimationFrame(this.renderLoop);
 
-    // Update particle count in case it changed
     this.particles.count = this.particleCount;
     this.particles.activeCount = this.activeCount;
 
-    // Render (reads shared position/velocity buffers directly)
-    this.renderer.render(this.particles, this.camera);
+    this.renderer.render(this.particles, this.camera, this.corralIds);
 
-    // Update stats — show active/total skiers
     this.ui.updateStats(
       this.simulationTime,
       this.avgSpeed,
       this.activeCount,
-      timestamp,
+      performance.now(),
       this.particleCount,
+      this.racePhase,
     );
   };
 
@@ -168,8 +166,6 @@ class Simulation {
 }
 
 // --- Bootstrap ---
-
-// Check for SharedArrayBuffer support
 if (typeof SharedArrayBuffer === 'undefined') {
   document.body.innerHTML = `
     <div style="color: #e0e0e0; font-family: monospace; padding: 40px; text-align: center;">

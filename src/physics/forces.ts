@@ -11,15 +11,7 @@ import type { Track } from './track';
  * - All force functions accept an `active` array and skip deactivated particles
  */
 
-/**
- * Self-propulsion: drives each particle toward its desired speed
- * along the local track forward direction.
- * 
- * Slope effect: uphill reduces effective desired speed, downhill increases it.
- * Formula: effectiveSpeed = desiredSpeed * max(0.1, 1 - slopeEffect * grade)
- * A 20% grade with slopeEffect=3.0 would cut speed by 60%.
- */
-const SLOPE_EFFECT = 3.0; // multiplier for grade's effect on speed
+const SLOPE_EFFECT = 3.0;
 
 export function applyPropulsion(
   positions: Float32Array,
@@ -40,16 +32,13 @@ export function applyPropulsion(
     const px = positions[i2];
     const py = positions[i2 + 1];
 
-    // Get local track info
     const proj = track.projectOnCenterline(px, py);
     const fwdX = proj.forwardX;
     const fwdY = proj.forwardY;
     const grade = proj.grade;
 
-    // Slope-adjusted desired speed
     const desSpeed = desiredSpeeds[i] * Math.max(0.1, 1 - SLOPE_EFFECT * grade);
 
-    // Target velocity along local forward direction
     const targetVx = fwdX * desSpeed;
     const targetVy = fwdY * desSpeed;
 
@@ -58,12 +47,6 @@ export function applyPropulsion(
   }
 }
 
-/**
- * Inter-particle repulsion using flat typed-array neighbor buffer.
- * 
- * F_rep = repulsionStrength * (1 - dist/repulsionRadius)^2 * normal
- * Only applied when dist < repulsionRadius.
- */
 export function applyRepulsionFlat(
   positions: Float32Array,
   accels: Float32Array,
@@ -89,8 +72,8 @@ export function applyRepulsionFlat(
 
     for (let k = 0; k < nCount; k++) {
       const j = neighborBuffer[k];
-      if (j <= i) continue; // avoid double-counting and self
-      if (!active[j]) continue; // skip deactivated
+      if (j <= i) continue;
+      if (!active[j]) continue;
 
       const j2 = j * 2;
       const dx = positions[j2] - px;
@@ -103,7 +86,6 @@ export function applyRepulsionFlat(
       const overlap = 1 - dist * invRadius;
       const force = strength * overlap * overlap;
 
-      // Normalized direction * force
       const invDist = 1 / dist;
       const fx = force * dx * invDist;
       const fy = force * dy * invDist;
@@ -116,12 +98,6 @@ export function applyRepulsionFlat(
   }
 }
 
-/**
- * Track boundary enforcement: pushes particles back onto the curved track.
- * 
- * Uses track.projectOnCenterline() to get lateral offset and 
- * local boundary distances for the curved track with variable width.
- */
 export function applyBoundary(
   positions: Float32Array,
   accels: Float32Array,
@@ -143,36 +119,28 @@ export function applyBoundary(
     const proj = track.projectOnCenterline(px, py);
     const { lateralOffset, halfWidth, forwardX, forwardY } = proj;
 
-    // Perpendicular (left-pointing)
     const perpX = -forwardY;
     const perpY = forwardX;
 
-    // Distance to left boundary (positive = inside)
     const dLeft = halfWidth - lateralOffset;
-    // Distance to right boundary (positive = inside)
     const dRight = halfWidth + lateralOffset;
 
-    // Push away from left boundary (push right = -perp direction)
     if (dLeft < margin) {
       const push = strength * (margin - dLeft);
       accels[i2]     -= perpX * push;
       accels[i2 + 1] -= perpY * push;
     }
 
-    // Push away from right boundary (push left = +perp direction)
     if (dRight < margin) {
       const push = strength * (margin - dRight);
       accels[i2]     += perpX * push;
       accels[i2 + 1] += perpY * push;
     }
 
-    // Also handle front/back boundaries of the track
     const centerIdx = proj.centerIdx;
     const dist = track.cdist[centerIdx];
     const minDist = track.cdist[0];
-    const maxDist = track.cdist[track.n - 1];
 
-    // Back boundary (near corrals)
     if (centerIdx <= 2) {
       const dBack = dist - minDist;
       if (dBack < margin) {
@@ -182,9 +150,8 @@ export function applyBoundary(
       }
     }
 
-    // Note: no front boundary push — skiers exit the track instead
+    // No front boundary push — skiers exit the track instead
 
-    // Hard clamp: if way outside, teleport back to just inside the boundary
     if (Math.abs(lateralOffset) > halfWidth + 2) {
       const clampedOffset = Math.sign(lateralOffset) * (halfWidth * 0.85);
       positions[i2]     = track.cx[centerIdx] + perpX * clampedOffset;
@@ -193,10 +160,6 @@ export function applyBoundary(
   }
 }
 
-/**
- * Apply velocity damping to all particles.
- * (Now handled inline in engine.ts to skip inactive particles)
- */
 export function applyDamping(
   velocities: Float32Array,
   count: number,

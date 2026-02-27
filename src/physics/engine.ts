@@ -1,16 +1,19 @@
 import type { SimulationConfig, ParticleSystem } from '../types';
-import { uniformRandomSpeed } from '../config';
+import { RacePhase } from '../types';
+import { uniformRandomSpeed, getCorralSpeedRange } from '../config';
 import { Track } from './track';
 import { SpatialHash } from './spatial-hash';
-import { applyPropulsion, applyRepulsionFlat, applyBoundary, applyDamping } from './forces';
+import { applyPropulsion, applyRepulsionFlat, applyBoundary } from './forces';
 
 /**
  * Physics engine: manages particle state and runs the simulation loop.
- * 
- * Phase 3: Updated for curved track geometry.
- * - Particles initialized along curved corral zone
- * - Forces use local track direction and slope
- * - Skiers that reach the track end are deactivated (moved off-screen, zero velocity)
+ *
+ * Phase 4: Corral system and mass start mechanics.
+ * - 10 corrals stacked behind the start line, each 50m deep x 60m wide
+ * - Skiers assigned to corrals; front corrals get faster skiers
+ * - PRE_START: repulsion active but no propulsion (jostling in place)
+ * - RACING: propulsion activates at t=0, natural wave propagation from front to back
+ * - Skiers colored by corral assignment
  */
 
 /** Off-screen position for deactivated skiers */
@@ -24,22 +27,28 @@ export class PhysicsEngine {
 
   private spatialHash: SpatialHash;
   private accelerations: Float32Array;
-  // Pre-allocated flat neighbor buffer (worst case: ~50 neighbors per query)
   private neighborBuffer: Int32Array;
   /** Per-particle active flag: 1 = active, 0 = exited the track */
   private active: Uint8Array;
+  /** Per-particle corral assignment (0 = corral 1/front, 9 = corral 10/back) */
+  corralIds: Uint8Array;
 
-  /** Elapsed simulation time in seconds */
+  /** Current race phase */
+  racePhase: RacePhase = RacePhase.PRE_START;
+
+  /** Elapsed simulation time in seconds (starts counting from race start) */
   simulationTime: number = 0;
 
-  constructor(config: SimulationConfig, positions?: Float32Array, velocities?: Float32Array) {
+  /** Pre-start jostling time (counts up during PRE_START phase) */
+  private preStartTime: number = 0;
+
+  constructor(config: SimulationConfig, positions?: Float32Array, velocities?: Float32Array, sharedCorralIds?: Uint8Array) {
     this.config = { ...config };
     this.track = new Track(config);
 
     const n = config.particleCount;
     this.spatialHash = new SpatialHash(config.repulsionRadius * 2, n);
 
-    // Use provided SharedArrayBuffer-backed arrays or create new ones
     this.particles = {
       count: n,
       activeCount: n,
@@ -53,48 +62,66 @@ export class PhysicsEngine {
     this.neighborBuffer = new Int32Array(512);
     this.active = new Uint8Array(n);
     this.active.fill(1);
+    // Use shared buffer if provided (for main thread to read corral IDs)
+    this.corralIds = sharedCorralIds ?? new Uint8Array(n);
 
     this.initializeParticles();
   }
 
   /**
-   * Place particles in the corral zone on the curved track.
-   * The corral zone extends from distance=-500m to distance=0 (start line).
-   * Speed is uniformly distributed between desiredSpeedMin and desiredSpeedMax.
+   * Place particles in corrals on the curved track.
+   *
+   * Corral layout:
+   *   Corral 0 (fastest): x = -50m to x = 0m (right behind start line)
+   *   Corral 1:           x = -100m to x = -50m
+   *   ...
+   *   Corral 9 (slowest): x = -500m to x = -450m
+   *
+   * Speed per corral: overlapping sub-ranges of [desiredSpeedMin, desiredSpeedMax].
+   * Skiers are distributed evenly across corrals.
    */
   private initializeParticles(): void {
-    const { config, particles, track } = this;
+    const { config, particles, track, corralIds } = this;
     const n = config.particleCount;
+    const { numCorrals, corralDepth } = config.corral;
 
-    // Scale corral depth based on particle count to avoid overpacking
-    const corralDepth = Math.min(500, Math.max(50, n * 2 / 60)); // ~60m wide in corral zone
+    const skiersPerCorral = Math.ceil(n / numCorrals);
 
     for (let i = 0; i < n; i++) {
-      // Get a random position in the corral zone using the track geometry
-      const pos = track.getRandomCorralPosition(-corralDepth, 0);
+      const corralIdx = Math.min(Math.floor(i / skiersPerCorral), numCorrals - 1);
+      corralIds[i] = corralIdx;
+
+      // Corral zone: corral 0 is from -corralDepth to 0, corral 1 from -2*corralDepth to -corralDepth, etc.
+      const corralStart = -(corralIdx + 1) * corralDepth;
+      const corralEnd = -corralIdx * corralDepth;
+
+      const pos = track.getRandomCorralPosition(corralStart, corralEnd);
       particles.positions[i * 2] = pos.x;
       particles.positions[i * 2 + 1] = pos.y;
 
       particles.velocities[i * 2] = 0;
       particles.velocities[i * 2 + 1] = 0;
 
-      // Uniform speed distribution
-      particles.desiredSpeeds[i] = uniformRandomSpeed(
+      // Speed from this corral's range
+      const speedRange = getCorralSpeedRange(
+        corralIdx,
+        numCorrals,
         config.desiredSpeedMin,
         config.desiredSpeedMax,
       );
+      particles.desiredSpeeds[i] = uniformRandomSpeed(speedRange.min, speedRange.max);
 
       particles.radii[i] = config.particleRadius;
       this.active[i] = 1;
     }
 
     this.particles.activeCount = n;
+    this.racePhase = RacePhase.PRE_START;
+    this.simulationTime = 0;
+    this.preStartTime = 0;
   }
 
-  /**
-   * Reset with new shared buffers and particle count.
-   */
-  reset(count: number, positions: Float32Array, velocities: Float32Array): void {
+  reset(count: number, positions: Float32Array, velocities: Float32Array, sharedCorralIds?: Uint8Array): void {
     const n = count;
     this.particles.count = n;
     this.particles.activeCount = n;
@@ -105,11 +132,24 @@ export class PhysicsEngine {
     this.accelerations = new Float32Array(n * 2);
     this.active = new Uint8Array(n);
     this.active.fill(1);
+    this.corralIds = sharedCorralIds ?? new Uint8Array(n);
     this.config.particleCount = n;
     this.spatialHash = new SpatialHash(this.config.repulsionRadius * 2, n);
 
     this.simulationTime = 0;
+    this.preStartTime = 0;
+    this.racePhase = RacePhase.PRE_START;
     this.initializeParticles();
+  }
+
+  /**
+   * Trigger the race start: switch from PRE_START to RACING.
+   */
+  startRace(): void {
+    if (this.racePhase === RacePhase.PRE_START) {
+      this.racePhase = RacePhase.RACING;
+      this.simulationTime = 0;
+    }
   }
 
   /**
@@ -119,7 +159,6 @@ export class PhysicsEngine {
     const { particles, track, active } = this;
     const n = particles.count;
     const maxDist = track.cdist[track.n - 1];
-    // Deactivation threshold: within 20m of the track end
     const exitThreshold = maxDist - 20;
 
     for (let i = 0; i < n; i++) {
@@ -133,7 +172,6 @@ export class PhysicsEngine {
       const dist = track.cdist[proj.centerIdx];
 
       if (dist >= exitThreshold) {
-        // Deactivate: move off-screen and zero velocity
         active[i] = 0;
         particles.positions[i2] = DEACTIVATED_X;
         particles.positions[i2 + 1] = DEACTIVATED_Y;
@@ -142,7 +180,6 @@ export class PhysicsEngine {
       }
     }
 
-    // Recount active
     let activeCount = 0;
     for (let i = 0; i < n; i++) {
       if (active[i]) activeCount++;
@@ -150,9 +187,6 @@ export class PhysicsEngine {
     particles.activeCount = activeCount;
   }
 
-  /**
-   * Advance the simulation by the given real-time delta (seconds).
-   */
   step(realDt: number): void {
     const dt = this.config.physicsTimestep;
     const simDt = realDt * this.config.simulationSpeed;
@@ -165,21 +199,20 @@ export class PhysicsEngine {
       timeRemaining -= dt;
     }
 
-    // Check for skiers exiting the track (once per step call, not per fixedStep)
-    this.removeExitedSkiers();
+    // Only remove exited skiers during RACING phase
+    if (this.racePhase === RacePhase.RACING) {
+      this.removeExitedSkiers();
+    }
   }
 
-  /**
-   * Single fixed-timestep physics step using Velocity Verlet integration.
-   */
   private fixedStep(dt: number): void {
     const { particles, accelerations, config, track, spatialHash, neighborBuffer, active } = this;
     const { positions, velocities, desiredSpeeds } = particles;
     const n = particles.count;
-    const n2 = n * 2;
     const halfDt = dt * 0.5;
+    const isRacing = this.racePhase === RacePhase.RACING;
 
-    // --- Velocity Verlet: half-step velocity (only active particles) ---
+    // Velocity Verlet: half-step velocity update
     for (let i = 0; i < n; i++) {
       if (!active[i]) continue;
       const i2 = i * 2;
@@ -187,7 +220,7 @@ export class PhysicsEngine {
       velocities[i2 + 1] += accelerations[i2 + 1] * halfDt;
     }
 
-    // --- Update positions (only active particles) ---
+    // Position update
     for (let i = 0; i < n; i++) {
       if (!active[i]) continue;
       const i2 = i * 2;
@@ -195,14 +228,19 @@ export class PhysicsEngine {
       positions[i2 + 1] += velocities[i2 + 1] * dt;
     }
 
-    // --- Compute new accelerations ---
+    // Clear accelerations
     accelerations.fill(0);
 
-    // Rebuild spatial hash (includes all particles; deactivated ones are far off-screen)
+    // Rebuild spatial hash
     spatialHash.rebuild(positions, n);
 
-    // Apply forces (force functions skip deactivated particles via position check)
-    applyPropulsion(positions, velocities, desiredSpeeds, accelerations, n, config, track, active);
+    // Apply forces
+    // Propulsion: ONLY during RACING phase
+    if (isRacing) {
+      applyPropulsion(positions, velocities, desiredSpeeds, accelerations, n, config, track, active);
+    }
+
+    // Repulsion: ALWAYS active (jostling in corrals during pre-start)
     applyRepulsionFlat(
       positions,
       accelerations,
@@ -212,9 +250,11 @@ export class PhysicsEngine {
       config,
       active,
     );
+
+    // Boundary: ALWAYS active
     applyBoundary(positions, accelerations, n, config, track, active);
 
-    // --- Velocity Verlet: second half-step (only active particles) ---
+    // Velocity Verlet: second half-step velocity update
     for (let i = 0; i < n; i++) {
       if (!active[i]) continue;
       const i2 = i * 2;
@@ -222,7 +262,7 @@ export class PhysicsEngine {
       velocities[i2 + 1] += accelerations[i2 + 1] * halfDt;
     }
 
-    // Apply damping (only active particles)
+    // Damping
     for (let i = 0; i < n; i++) {
       if (!active[i]) continue;
       const i2 = i * 2;
@@ -230,12 +270,14 @@ export class PhysicsEngine {
       velocities[i2 + 1] *= config.damping;
     }
 
-    this.simulationTime += dt;
+    // Update time
+    if (isRacing) {
+      this.simulationTime += dt;
+    } else {
+      this.preStartTime += dt;
+    }
   }
 
-  /**
-   * Get average speed of active particles.
-   */
   getAverageSpeed(): number {
     const { velocities, count } = this.particles;
     let totalSpeed = 0;

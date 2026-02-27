@@ -1,13 +1,15 @@
-import { SimState } from '../types';
+import { SimState, RacePhase } from '../types';
 
 /**
  * UI Controls: manages the HTML control panel and stats display.
- * Communicates state changes via callbacks.
+ * Phase 4: Adds "Start Race" button and race phase indicator.
  */
 export class UIControls {
   private btnPlay: HTMLButtonElement;
   private btnPause: HTMLButtonElement;
   private btnReset: HTMLButtonElement;
+  private btnStartRace: HTMLButtonElement;
+  private btnColorMode: HTMLButtonElement;
   private sliderSpeed: HTMLInputElement;
   private sliderCount: HTMLInputElement;
   private valSpeed: HTMLSpanElement;
@@ -17,13 +19,16 @@ export class UIControls {
   private statFps: HTMLSpanElement;
   private statAvgSpeed: HTMLSpanElement;
   private statCount: HTMLSpanElement;
+  private statPhase: HTMLSpanElement;
 
-  // Callbacks
   onStateChange: ((state: SimState) => void) | null = null;
   onSpeedChange: ((speed: number) => void) | null = null;
   onCountChange: ((count: number) => void) | null = null;
+  onStartRace: (() => void) | null = null;
+  onColorModeChange: ((mode: number) => void) | null = null;
 
-  // FPS tracking
+  private colorMode: number = 0;
+
   private frameCount = 0;
   private fpsAccumulator = 0;
   private lastFpsUpdate = 0;
@@ -33,6 +38,8 @@ export class UIControls {
     this.btnPlay = document.getElementById('btn-play') as HTMLButtonElement;
     this.btnPause = document.getElementById('btn-pause') as HTMLButtonElement;
     this.btnReset = document.getElementById('btn-reset') as HTMLButtonElement;
+    this.btnStartRace = document.getElementById('btn-start-race') as HTMLButtonElement;
+    this.btnColorMode = document.getElementById('btn-color-mode') as HTMLButtonElement;
     this.sliderSpeed = document.getElementById('slider-speed') as HTMLInputElement;
     this.sliderCount = document.getElementById('slider-count') as HTMLInputElement;
     this.valSpeed = document.getElementById('val-speed') as HTMLSpanElement;
@@ -42,6 +49,7 @@ export class UIControls {
     this.statFps = document.getElementById('stat-fps') as HTMLSpanElement;
     this.statAvgSpeed = document.getElementById('stat-avg-speed') as HTMLSpanElement;
     this.statCount = document.getElementById('stat-count') as HTMLSpanElement;
+    this.statPhase = document.getElementById('stat-phase') as HTMLSpanElement;
 
     this.setupListeners();
   }
@@ -59,6 +67,21 @@ export class UIControls {
 
     this.btnReset.addEventListener('click', () => {
       this.onCountChange?.(parseInt(this.sliderCount.value, 10));
+      // Re-enable start race button
+      this.btnStartRace.disabled = false;
+      this.btnStartRace.classList.remove('started');
+    });
+
+    this.btnStartRace.addEventListener('click', () => {
+      this.onStartRace?.();
+      this.btnStartRace.disabled = true;
+      this.btnStartRace.classList.add('started');
+    });
+
+    this.btnColorMode.addEventListener('click', () => {
+      this.colorMode = this.colorMode === 0 ? 1 : 0;
+      this.btnColorMode.textContent = this.colorMode === 0 ? 'Color: Group' : 'Color: Speed';
+      this.onColorModeChange?.(this.colorMode);
     });
 
     this.sliderSpeed.addEventListener('input', () => {
@@ -72,7 +95,6 @@ export class UIControls {
       this.valCount.textContent = count.toString();
     });
 
-    // Count change only applies on release (triggers reset)
     this.sliderCount.addEventListener('change', () => {
       const count = parseInt(this.sliderCount.value, 10);
       this.onCountChange?.(count);
@@ -86,7 +108,6 @@ export class UIControls {
 
   /**
    * Update the stats display. Call once per frame.
-   * @param totalCount - optional total count (when different from activeCount due to exits)
    */
   updateStats(
     simTime: number,
@@ -94,12 +115,12 @@ export class UIControls {
     activeCount: number,
     timestamp: number,
     totalCount?: number,
+    racePhase?: RacePhase,
   ): void {
     this.frameCount++;
     this.fpsAccumulator += timestamp - this.lastFpsUpdate;
     this.lastFpsUpdate = timestamp;
 
-    // Update FPS every 500ms
     if (this.fpsAccumulator >= 500) {
       this.currentFps = Math.round((this.frameCount / this.fpsAccumulator) * 1000);
       this.frameCount = 0;
@@ -110,11 +131,20 @@ export class UIControls {
     this.statFps.textContent = `${this.currentFps}`;
     this.statAvgSpeed.textContent = `${avgSpeed.toFixed(1)} m/s`;
 
-    // Show active/total if skiers have exited
     if (totalCount !== undefined && totalCount !== activeCount) {
       this.statCount.textContent = `${activeCount} / ${totalCount}`;
     } else {
       this.statCount.textContent = `${activeCount}`;
+    }
+
+    if (this.statPhase) {
+      if (racePhase === RacePhase.PRE_START) {
+        this.statPhase.textContent = 'Pre-start';
+        this.statPhase.style.color = '#f0c040';
+      } else {
+        this.statPhase.textContent = 'Racing';
+        this.statPhase.style.color = '#40f040';
+      }
     }
   }
 }

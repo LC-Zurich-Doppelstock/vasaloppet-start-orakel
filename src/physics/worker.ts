@@ -1,19 +1,13 @@
-import type { MainToWorkerMessage, WorkerToMainMessage, SimulationConfig } from '../types';
+import type { MainToWorkerMessage, WorkerToMainMessage } from '../types';
 import { PhysicsEngine } from './engine';
 
 /**
  * Physics Web Worker.
- * 
+ *
  * Runs the physics simulation on a dedicated thread.
- * Shares position/velocity data with the main thread via SharedArrayBuffer.
- * 
- * Protocol:
- * - Main sends 'init' with config + shared buffers → worker creates engine
- * - Main sends 'start' → worker begins simulation loop
- * - Main sends 'pause' → worker pauses
- * - Main sends 'reset' → worker resets with new count + buffers
- * - Main sends 'setSpeed' → worker adjusts sim speed
- * - Worker sends 'frame' each physics tick with stats (including activeCount)
+ * Shares position/velocity/corralId data with the main thread via SharedArrayBuffer.
+ *
+ * Phase 4: Supports startRace message and reports racePhase.
  */
 
 let engine: PhysicsEngine | null = null;
@@ -24,31 +18,26 @@ function sendMessage(msg: WorkerToMainMessage): void {
   self.postMessage(msg);
 }
 
-/**
- * Physics loop: runs via setTimeout to decouple from requestAnimationFrame.
- * Targets ~120Hz physics updates.
- */
 function physicsLoop(): void {
   if (!running || !engine) return;
 
   const now = performance.now();
-  const dt = Math.min((now - lastTime) / 1000, 0.05); // cap at 50ms
+  const dt = Math.min((now - lastTime) / 1000, 0.05);
   lastTime = now;
 
   if (dt > 0) {
     engine.step(dt);
 
-    // Send stats back to main thread (lightweight message)
     sendMessage({
       type: 'frame',
       simulationTime: engine.simulationTime,
       avgSpeed: engine.getAverageSpeed(),
       count: engine.particles.count,
       activeCount: engine.particles.activeCount,
+      racePhase: engine.racePhase,
     });
   }
 
-  // Schedule next tick — aim for ~120Hz but allow the browser to schedule
   setTimeout(physicsLoop, 4);
 }
 
@@ -59,7 +48,8 @@ self.onmessage = (e: MessageEvent<MainToWorkerMessage>) => {
     case 'init': {
       const positions = new Float32Array(msg.positionBuffer);
       const velocities = new Float32Array(msg.velocityBuffer);
-      engine = new PhysicsEngine(msg.config, positions, velocities);
+      const corralIds = new Uint8Array(msg.corralIdBuffer);
+      engine = new PhysicsEngine(msg.config, positions, velocities, corralIds);
       sendMessage({ type: 'ready' });
       break;
     }
@@ -81,7 +71,8 @@ self.onmessage = (e: MessageEvent<MainToWorkerMessage>) => {
       if (engine) {
         const positions = new Float32Array(msg.positionBuffer);
         const velocities = new Float32Array(msg.velocityBuffer);
-        engine.reset(msg.count, positions, velocities);
+        const corralIds = new Uint8Array(msg.corralIdBuffer);
+        engine.reset(msg.count, positions, velocities, corralIds);
       }
       sendMessage({ type: 'ready' });
       break;
@@ -90,6 +81,13 @@ self.onmessage = (e: MessageEvent<MainToWorkerMessage>) => {
     case 'setSpeed': {
       if (engine) {
         engine.config.simulationSpeed = msg.speed;
+      }
+      break;
+    }
+
+    case 'startRace': {
+      if (engine) {
+        engine.startRace();
       }
       break;
     }

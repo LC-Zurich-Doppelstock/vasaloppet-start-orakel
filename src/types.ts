@@ -55,6 +55,18 @@ export interface ParticleSystem {
   radii: Float32Array;
 }
 
+/** Corral configuration */
+export interface CorralConfig {
+  /** Number of corrals */
+  numCorrals: number;
+  /** Depth of each corral in meters */
+  corralDepth: number;
+  /** Width of corral zone in meters (same as track start width) */
+  corralWidth: number;
+  /** Packing density: skiers per square meter */
+  packingDensity: number;
+}
+
 /** Simulation configuration */
 export interface SimulationConfig {
   // Particles
@@ -74,9 +86,12 @@ export interface SimulationConfig {
   physicsTimestep: number;         // seconds
   simulationSpeed: number;         // multiplier
 
-  // Track (Phase 1: simple flat rectangle)
+  // Track
   trackLength: number;             // meters
   trackWidth: number;              // meters
+
+  // Corrals (Phase 4)
+  corral: CorralConfig;
 }
 
 /** Simulation state enum */
@@ -85,19 +100,30 @@ export enum SimState {
   RUNNING = 'running',
 }
 
+/**
+ * Race phase: tracks whether the race has started.
+ * PRE_START: skiers jostle in corrals, no propulsion
+ * RACING: propulsion active, skiers move forward
+ */
+export enum RacePhase {
+  PRE_START = 'pre_start',
+  RACING = 'racing',
+}
+
 // ============================================================
 // Worker message protocol
 // ============================================================
 
 /** Messages from main thread to worker */
 export type MainToWorkerMessage =
-  | { type: 'init'; config: SimulationConfig; positionBuffer: SharedArrayBuffer; velocityBuffer: SharedArrayBuffer }
+  | { type: 'init'; config: SimulationConfig; positionBuffer: SharedArrayBuffer; velocityBuffer: SharedArrayBuffer; corralIdBuffer: SharedArrayBuffer }
   | { type: 'start' }
   | { type: 'pause' }
-  | { type: 'reset'; count: number; positionBuffer: SharedArrayBuffer; velocityBuffer: SharedArrayBuffer }
-  | { type: 'setSpeed'; speed: number };
+  | { type: 'reset'; count: number; positionBuffer: SharedArrayBuffer; velocityBuffer: SharedArrayBuffer; corralIdBuffer: SharedArrayBuffer }
+  | { type: 'setSpeed'; speed: number }
+  | { type: 'startRace' };
 
 /** Messages from worker to main thread */
 export type WorkerToMainMessage =
   | { type: 'ready' }
-  | { type: 'frame'; simulationTime: number; avgSpeed: number; count: number; activeCount: number };
+  | { type: 'frame'; simulationTime: number; avgSpeed: number; count: number; activeCount: number; racePhase: RacePhase };

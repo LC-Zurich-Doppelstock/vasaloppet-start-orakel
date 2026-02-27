@@ -1,47 +1,71 @@
 /**
- * Spatial hash grid for efficient neighbor queries.
+ * Optimized spatial hash grid for efficient neighbor queries.
  * 
- * Divides 2D space into cells of a fixed size. Each cell stores
- * indices of particles that fall within it. Neighbor queries check
- * the 9 surrounding cells (3x3 grid around the query cell).
+ * Phase 2: Zero-allocation design using flat typed arrays.
  * 
- * Rebuilt from scratch each physics step — no incremental updates.
- * Uses flat typed arrays for cache-friendly access.
+ * Uses a counting sort approach:
+ * 1. Count particles per cell
+ * 2. Prefix sum to get cell start indices
+ * 3. Scatter particle indices into sorted array
+ * 
+ * This avoids Map lookups, array push/clear, and all GC pressure.
  */
 export class SpatialHash {
   private readonly cellSize: number;
   private readonly invCellSize: number;
 
-  // Map from cell key to list of particle indices
-  // Using a Map<number, number[]> for simplicity in Phase 1.
-  // Phase 2 will use flat typed arrays.
-  private cells: Map<number, number[]> = new Map();
+  // Hash table size (power of 2 for fast modulo via bitmask)
+  private readonly tableSize: number;
+  private readonly tableMask: number;
 
-  // Large prime for hashing cell coordinates
+  // cellCount[hash] = number of particles in this cell
+  private cellCount: Int32Array;
+  // cellStart[hash] = starting index in sortedIndices for this cell
+  private cellStart: Int32Array;
+  // Flat sorted array of particle indices, grouped by cell
+  private sortedIndices: Int32Array;
+  // Temporary: which cell each particle hashes to
+  private particleCellHash: Int32Array;
+
+  // Capacity tracking
+  private maxParticles: number;
+
+  // Large primes for hashing cell coordinates
   private static readonly HASH_PRIME1 = 73856093;
   private static readonly HASH_PRIME2 = 19349663;
 
-  constructor(cellSize: number) {
+  constructor(cellSize: number, initialCapacity: number = 16384) {
     this.cellSize = cellSize;
     this.invCellSize = 1 / cellSize;
+
+    // Table size: next power of 2 >= 4 * initialCapacity (low load factor)
+    this.tableSize = Math.max(1024, nextPow2(initialCapacity * 4));
+    this.tableMask = this.tableSize - 1;
+
+    this.cellCount = new Int32Array(this.tableSize);
+    this.cellStart = new Int32Array(this.tableSize);
+    this.sortedIndices = new Int32Array(initialCapacity);
+    this.particleCellHash = new Int32Array(initialCapacity);
+    this.maxParticles = initialCapacity;
   }
 
   /**
-   * Hash a cell coordinate to a single integer key.
+   * Hash cell coordinates to a table index.
    */
   private hashCell(cx: number, cy: number): number {
-    // Bit-level hashing for integer cell coordinates
-    return (cx * SpatialHash.HASH_PRIME1) ^ (cy * SpatialHash.HASH_PRIME2);
+    const h = ((cx * SpatialHash.HASH_PRIME1) ^ (cy * SpatialHash.HASH_PRIME2)) | 0;
+    return (h & 0x7FFFFFFF) & this.tableMask;
   }
 
   /**
-   * Get the cell coordinates for a world position.
+   * Ensure arrays can hold the given particle count.
    */
-  private getCellCoords(x: number, y: number): [number, number] {
-    return [
-      Math.floor(x * this.invCellSize),
-      Math.floor(y * this.invCellSize),
-    ];
+  private ensureCapacity(count: number): void {
+    if (count > this.maxParticles) {
+      this.maxParticles = count * 2;
+      this.sortedIndices = new Int32Array(this.maxParticles);
+      this.particleCellHash = new Int32Array(this.maxParticles);
+    }
   }
 
   /**
@@ -50,27 +74,73 @@ export class SpatialHash {
    * count: number of particles
    */
   rebuild(positions: Float32Array, count: number): void {
-    this.cells.clear();
+    this.ensureCapacity(count);
 
+    const { cellCount, cellStart, sortedIndices, particleCellHash, invCellSize } = this;
+
+    // 1. Clear cell counts
+    cellCount.fill(0);
+
+    // 2. Count particles per cell
     for (let i = 0; i < count; i++) {
-      const x = positions[i * 2];
-      const y = positions[i * 2 + 1];
-      const [cx, cy] = this.getCellCoords(x, y);
-      const key = this.hashCell(cx, cy);
+      const cx = Math.floor(positions[i * 2] * invCellSize);
+      const cy = Math.floor(positions[i * 2 + 1] * invCellSize);
+      const h = this.hashCell(cx, cy);
+      particleCellHash[i] = h;
+      cellCount[h]++;
+    }
 
-      let cell = this.cells.get(key);
-      if (cell === undefined) {
-        cell = [];
-        this.cells.set(key, cell);
-      }
-      cell.push(i);
+    // 3. Prefix sum: compute start index for each cell
+    let sum = 0;
+    for (let i = 0; i < this.tableSize; i++) {
+      cellStart[i] = sum;
+      sum += cellCount[i];
+    }
+
+    // 4. Reset cellCount to use as write cursor
+    cellCount.fill(0);
+
+    // 5. Scatter particle indices into sorted array
+    for (let i = 0; i < count; i++) {
+      const h = particleCellHash[i];
+      const idx = cellStart[h] + cellCount[h];
+      sortedIndices[idx] = i;
+      cellCount[h]++;
     }
   }
 
   /**
-   * Query all particle indices within the neighborhood of a given position.
-   * Checks the 3x3 grid of cells around the query position.
-   * Results are written into the provided array and the count is returned.
+   * Query all particle indices within the 3x3 neighborhood of a given position.
+   * Calls the callback for each neighbor found.
+   * Returns the total count of neighbors.
+   *
+   * This version writes into a pre-allocated Int32Array to avoid any allocations.
+   */
+  queryNeighborsFlat(
+    x: number,
+    y: number,
+    results: Int32Array,
+  ): number {
+    let resultCount = 0;
+    const cx = Math.floor(x * this.invCellSize);
+    const cy = Math.floor(y * this.invCellSize);
+
+    for (let dx = -1; dx <= 1; dx++) {
+      for (let dy = -1; dy <= 1; dy++) {
+        const h = this.hashCell(cx + dx, cy + dy);
+        const start = this.cellStart[h];
+        const end = start + this.cellCount[h];
+        for (let k = start; k < end; k++) {
+          results[resultCount++] = this.sortedIndices[k];
+        }
+      }
+    }
+
+    return resultCount;
+  }
+
+  /**
+   * Legacy API: query neighbors into a JS array (for backward compatibility).
    */
   queryNeighbors(
     x: number,
@@ -78,20 +148,33 @@ export class SpatialHash {
     results: number[],
   ): number {
     results.length = 0;
-    const [cx, cy] = this.getCellCoords(x, y);
+    const cx = Math.floor(x * this.invCellSize);
+    const cy = Math.floor(y * this.invCellSize);
 
     for (let dx = -1; dx <= 1; dx++) {
       for (let dy = -1; dy <= 1; dy++) {
-        const key = this.hashCell(cx + dx, cy + dy);
-        const cell = this.cells.get(key);
-        if (cell !== undefined) {
-          for (let k = 0; k < cell.length; k++) {
-            results.push(cell[k]);
-          }
+        const h = this.hashCell(cx + dx, cy + dy);
+        const start = this.cellStart[h];
+        const end = start + this.cellCount[h];
+        for (let k = start; k < end; k++) {
+          results.push(this.sortedIndices[k]);
         }
       }
     }
 
     return results.length;
   }
+}
+
+/**
+ * Next power of 2 >= n.
+ */
+function nextPow2(n: number): number {
+  let v = n - 1;
+  v |= v >> 1;
+  v |= v >> 2;
+  v |= v >> 4;
+  v |= v >> 8;
+  v |= v >> 16;
+  return v + 1;
 }

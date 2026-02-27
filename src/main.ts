@@ -1,86 +1,183 @@
+import type { MainToWorkerMessage, WorkerToMainMessage, ParticleSystem } from './types';
 import { SimState } from './types';
 import { DEFAULT_CONFIG } from './config';
-import { PhysicsEngine } from './physics/engine';
+import { Track } from './physics/track';
 import { WebGLRenderer } from './renderer/webgl-renderer';
 import { Camera } from './renderer/camera';
 import { UIControls } from './ui/controls';
 
 /**
  * Main application entry point.
- * Wires together physics, rendering, camera, and UI.
+ * 
+ * Phase 2: Physics runs in a Web Worker.
+ * Position/velocity data is shared via SharedArrayBuffer (zero-copy).
+ * Main thread only handles rendering + UI.
  */
 class Simulation {
-  private engine: PhysicsEngine;
   private renderer: WebGLRenderer;
   private camera: Camera;
   private ui: UIControls;
+  private track: Track;
+  private worker: Worker;
+
+  // Shared buffers between main thread and worker
+  private positionBuffer!: SharedArrayBuffer;
+  private velocityBuffer!: SharedArrayBuffer;
+  private particles!: ParticleSystem;
 
   private state: SimState = SimState.RUNNING;
-  private lastTimestamp: number = 0;
   private animationFrameId: number = 0;
 
+  // Stats from worker
+  private simulationTime: number = 0;
+  private avgSpeed: number = 0;
+  private particleCount: number;
+
   constructor() {
-    // Initialize physics
     const config = { ...DEFAULT_CONFIG };
-    this.engine = new PhysicsEngine(config);
+    this.particleCount = config.particleCount;
+    this.track = new Track(config);
 
     // Initialize renderer
     const canvas = document.getElementById('simulation-canvas') as HTMLCanvasElement;
     if (!canvas) throw new Error('Canvas element not found');
     this.renderer = new WebGLRenderer(canvas);
-    this.renderer.setTrack(this.engine.track);
+    this.renderer.setTrack(this.track);
 
-    // Initialize camera — center on the start area
-    // Start centered at x=-100 (middle of corral area), scale so we can see the width
+    // Initialize camera
     this.camera = new Camera(-100, 0, 0.15);
     this.camera.attachToCanvas(canvas);
+
+    // Allocate shared buffers
+    this.allocateBuffers(config.particleCount);
+
+    // Create physics worker
+    this.worker = new Worker(
+      new URL('./physics/worker.ts', import.meta.url),
+      { type: 'module' },
+    );
+
+    this.worker.onmessage = (e: MessageEvent<WorkerToMainMessage>) => {
+      const msg = e.data;
+      switch (msg.type) {
+        case 'ready':
+          // Worker is initialized, start if we should be running
+          if (this.state === SimState.RUNNING) {
+            this.sendWorker({ type: 'start' });
+          }
+          break;
+        case 'frame':
+          this.simulationTime = msg.simulationTime;
+          this.avgSpeed = msg.avgSpeed;
+          this.particleCount = msg.count;
+          break;
+      }
+    };
+
+    // Initialize worker with config + shared buffers
+    this.sendWorker({
+      type: 'init',
+      config,
+      positionBuffer: this.positionBuffer,
+      velocityBuffer: this.velocityBuffer,
+    });
 
     // Initialize UI
     this.ui = new UIControls();
     this.ui.onStateChange = (state) => {
       this.state = state;
+      if (state === SimState.RUNNING) {
+        this.sendWorker({ type: 'start' });
+      } else {
+        this.sendWorker({ type: 'pause' });
+      }
     };
     this.ui.onSpeedChange = (speed) => {
-      this.engine.config.simulationSpeed = speed;
+      this.sendWorker({ type: 'setSpeed', speed });
     };
     this.ui.onCountChange = (count) => {
-      this.engine.reset(count);
-      this.renderer.setTrack(this.engine.track);
+      this.sendWorker({ type: 'pause' });
+      this.allocateBuffers(count);
+      this.particleCount = count;
+      this.sendWorker({
+        type: 'reset',
+        count,
+        positionBuffer: this.positionBuffer,
+        velocityBuffer: this.velocityBuffer,
+      });
     };
 
-    // Start the render loop
-    this.lastTimestamp = performance.now();
-    this.loop(this.lastTimestamp);
+    // Start render loop
+    this.renderLoop(performance.now());
   }
 
-  private loop = (timestamp: number): void => {
-    this.animationFrameId = requestAnimationFrame(this.loop);
+  /**
+   * Allocate SharedArrayBuffers for position and velocity data.
+   */
+  private allocateBuffers(count: number): void {
+    // Float32: 4 bytes per component, 2 components (x, y) per particle
+    this.positionBuffer = new SharedArrayBuffer(count * 2 * 4);
+    this.velocityBuffer = new SharedArrayBuffer(count * 2 * 4);
 
-    const dt = Math.min((timestamp - this.lastTimestamp) / 1000, 0.1); // cap at 100ms
-    this.lastTimestamp = timestamp;
+    this.particles = {
+      count,
+      positions: new Float32Array(this.positionBuffer),
+      velocities: new Float32Array(this.velocityBuffer),
+      desiredSpeeds: new Float32Array(0), // not needed on main thread
+      radii: new Float32Array(0),
+    };
+  }
 
-    // Physics step
-    if (this.state === SimState.RUNNING && dt > 0) {
-      this.engine.step(dt);
-    }
+  private sendWorker(msg: MainToWorkerMessage): void {
+    this.worker.postMessage(msg);
+  }
 
-    // Render
-    this.renderer.render(this.engine.particles, this.camera);
+  /**
+   * Render loop: runs at display refresh rate via requestAnimationFrame.
+   * Only reads shared buffers (written by worker) — no synchronization needed
+   * since Float32Array reads/writes are atomic at the element level and we
+   * tolerate tearing (visual only).
+   */
+  private renderLoop = (timestamp: number): void => {
+    this.animationFrameId = requestAnimationFrame(this.renderLoop);
+
+    // Update particle count in case it changed
+    this.particles.count = this.particleCount;
+
+    // Render (reads shared position/velocity buffers directly)
+    this.renderer.render(this.particles, this.camera);
 
     // Update stats
     this.ui.updateStats(
-      this.engine.simulationTime,
-      this.engine.getAverageSpeed(),
-      this.engine.particles.count,
+      this.simulationTime,
+      this.avgSpeed,
+      this.particleCount,
       timestamp,
     );
   };
 
   dispose(): void {
     cancelAnimationFrame(this.animationFrameId);
+    this.worker.terminate();
     this.renderer.dispose();
   }
 }
 
 // --- Bootstrap ---
-new Simulation();
+
+// Check for SharedArrayBuffer support
+if (typeof SharedArrayBuffer === 'undefined') {
+  document.body.innerHTML = `
+    <div style="color: #e0e0e0; font-family: monospace; padding: 40px; text-align: center;">
+      <h2>SharedArrayBuffer not available</h2>
+      <p>This simulation requires SharedArrayBuffer for multi-threaded physics.</p>
+      <p>Make sure the page is served with the required COOP/COEP headers.</p>
+      <p style="color: #888; margin-top: 20px;">
+        Cross-Origin-Opener-Policy: same-origin<br>
+        Cross-Origin-Embedder-Policy: require-corp
+      </p>
+    </div>
+  `;
+} else {
+  new Simulation();
+}

@@ -82,3 +82,20 @@ export enum SimState {
   PAUSED = 'paused',
   RUNNING = 'running',
 }
+
+// ============================================================
+// Worker message protocol
+// ============================================================
+
+/** Messages from main thread to worker */
+export type MainToWorkerMessage =
+  | { type: 'init'; config: SimulationConfig; positionBuffer: SharedArrayBuffer; velocityBuffer: SharedArrayBuffer }
+  | { type: 'start' }
+  | { type: 'pause' }
+  | { type: 'reset'; count: number; positionBuffer: SharedArrayBuffer; velocityBuffer: SharedArrayBuffer }
+  | { type: 'setSpeed'; speed: number };
+
+/** Messages from worker to main thread */
+export type WorkerToMainMessage =
+  | { type: 'ready' }
+  | { type: 'frame'; simulationTime: number; avgSpeed: number; count: number };

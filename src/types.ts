@@ -43,6 +43,8 @@ export interface Particle {
 /** Simulation state — all particle data stored in flat typed arrays */
 export interface ParticleSystem {
   count: number;
+  /** Number of particles still active (not yet exited) */
+  activeCount: number;
   /** Interleaved [x0, y0, x1, y1, ...] */
   positions: Float32Array;
   /** Interleaved [vx0, vy0, vx1, vy1, ...] */
@@ -58,8 +60,8 @@ export interface SimulationConfig {
   // Particles
   particleCount: number;
   particleRadius: number;          // meters
-  desiredSpeedMean: number;        // m/s
-  desiredSpeedStdDev: number;      // m/s
+  desiredSpeedMin: number;         // min desired speed (m/s) — uniform distribution
+  desiredSpeedMax: number;         // max desired speed (m/s) — uniform distribution
 
   // Forces
   propulsionStrength: number;
@@ -98,4 +100,4 @@ export type MainToWorkerMessage =
 /** Messages from worker to main thread */
 export type WorkerToMainMessage =
   | { type: 'ready' }
-  | { type: 'frame'; simulationTime: number; avgSpeed: number; count: number };
+  | { type: 'frame'; simulationTime: number; avgSpeed: number; count: number; activeCount: number };

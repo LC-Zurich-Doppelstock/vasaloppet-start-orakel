@@ -9,7 +9,7 @@ import { UIControls } from './ui/controls';
 /**
  * Main application entry point.
  * 
- * Phase 2: Physics runs in a Web Worker.
+ * Physics runs in a Web Worker.
  * Position/velocity data is shared via SharedArrayBuffer (zero-copy).
  * Main thread only handles rendering + UI.
  */
@@ -32,10 +32,12 @@ class Simulation {
   private simulationTime: number = 0;
   private avgSpeed: number = 0;
   private particleCount: number;
+  private activeCount: number;
 
   constructor() {
     const config = { ...DEFAULT_CONFIG };
     this.particleCount = config.particleCount;
+    this.activeCount = config.particleCount;
     this.track = new Track(config);
 
     // Initialize renderer
@@ -70,6 +72,7 @@ class Simulation {
           this.simulationTime = msg.simulationTime;
           this.avgSpeed = msg.avgSpeed;
           this.particleCount = msg.count;
+          this.activeCount = msg.activeCount;
           break;
       }
     };
@@ -99,6 +102,7 @@ class Simulation {
       this.sendWorker({ type: 'pause' });
       this.allocateBuffers(count);
       this.particleCount = count;
+      this.activeCount = count;
       this.sendWorker({
         type: 'reset',
         count,
@@ -121,6 +125,7 @@ class Simulation {
 
     this.particles = {
       count,
+      activeCount: count,
       positions: new Float32Array(this.positionBuffer),
       velocities: new Float32Array(this.velocityBuffer),
       desiredSpeeds: new Float32Array(0), // not needed on main thread
@@ -134,25 +139,24 @@ class Simulation {
 
   /**
    * Render loop: runs at display refresh rate via requestAnimationFrame.
-   * Only reads shared buffers (written by worker) — no synchronization needed
-   * since Float32Array reads/writes are atomic at the element level and we
-   * tolerate tearing (visual only).
    */
   private renderLoop = (timestamp: number): void => {
     this.animationFrameId = requestAnimationFrame(this.renderLoop);
 
     // Update particle count in case it changed
     this.particles.count = this.particleCount;
+    this.particles.activeCount = this.activeCount;
 
     // Render (reads shared position/velocity buffers directly)
     this.renderer.render(this.particles, this.camera);
 
-    // Update stats
+    // Update stats — show active/total skiers
     this.ui.updateStats(
       this.simulationTime,
       this.avgSpeed,
-      this.particleCount,
+      this.activeCount,
       timestamp,
+      this.particleCount,
     );
   };
 

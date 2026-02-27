@@ -8,17 +8,15 @@ import type { Track } from './track';
  * - Propulsion follows local track direction (not always +x)
  * - Slope effect reduces/increases effective desired speed
  * - Boundary force uses Track.projectOnCenterline() for curved boundaries
+ * - All force functions accept an `active` array and skip deactivated particles
  */
 
 /**
  * Self-propulsion: drives each particle toward its desired speed
  * along the local track forward direction.
  * 
- * Phase 3: Uses track.projectOnCenterline() to get local forward direction
- * and grade for slope effects.
- * 
  * Slope effect: uphill reduces effective desired speed, downhill increases it.
- * Formula: effectiveSpeed = desiredSpeed * (1 - slopeEffect * grade)
+ * Formula: effectiveSpeed = desiredSpeed * max(0.1, 1 - slopeEffect * grade)
  * A 20% grade with slopeEffect=3.0 would cut speed by 60%.
  */
 const SLOPE_EFFECT = 3.0; // multiplier for grade's effect on speed
@@ -31,10 +29,13 @@ export function applyPropulsion(
   count: number,
   config: SimulationConfig,
   track: Track,
+  active: Uint8Array,
 ): void {
   const strength = config.propulsionStrength;
 
   for (let i = 0; i < count; i++) {
+    if (!active[i]) continue;
+
     const i2 = i * 2;
     const px = positions[i2];
     const py = positions[i2 + 1];
@@ -62,8 +63,6 @@ export function applyPropulsion(
  * 
  * F_rep = repulsionStrength * (1 - dist/repulsionRadius)^2 * normal
  * Only applied when dist < repulsionRadius.
- * 
- * (Unchanged from Phase 2 — no track dependency)
  */
 export function applyRepulsionFlat(
   positions: Float32Array,
@@ -72,6 +71,7 @@ export function applyRepulsionFlat(
   neighborBuffer: Int32Array,
   queryNeighborsFlat: (x: number, y: number, results: Int32Array) => number,
   config: SimulationConfig,
+  active: Uint8Array,
 ): void {
   const strength = config.repulsionStrength;
   const radius = config.repulsionRadius;
@@ -79,6 +79,8 @@ export function applyRepulsionFlat(
   const invRadius = 1 / radius;
 
   for (let i = 0; i < count; i++) {
+    if (!active[i]) continue;
+
     const i2 = i * 2;
     const px = positions[i2];
     const py = positions[i2 + 1];
@@ -88,6 +90,7 @@ export function applyRepulsionFlat(
     for (let k = 0; k < nCount; k++) {
       const j = neighborBuffer[k];
       if (j <= i) continue; // avoid double-counting and self
+      if (!active[j]) continue; // skip deactivated
 
       const j2 = j * 2;
       const dx = positions[j2] - px;
@@ -116,7 +119,7 @@ export function applyRepulsionFlat(
 /**
  * Track boundary enforcement: pushes particles back onto the curved track.
  * 
- * Phase 3: Uses track.projectOnCenterline() to get lateral offset and 
+ * Uses track.projectOnCenterline() to get lateral offset and 
  * local boundary distances for the curved track with variable width.
  */
 export function applyBoundary(
@@ -125,11 +128,14 @@ export function applyBoundary(
   count: number,
   config: SimulationConfig,
   track: Track,
+  active: Uint8Array,
 ): void {
   const strength = config.boundaryStrength;
   const margin = config.particleRadius * 2;
 
   for (let i = 0; i < count; i++) {
+    if (!active[i]) continue;
+
     const i2 = i * 2;
     const px = positions[i2];
     const py = positions[i2 + 1];
@@ -161,7 +167,6 @@ export function applyBoundary(
     }
 
     // Also handle front/back boundaries of the track
-    // Use the centerline distance for longitudinal clamping
     const centerIdx = proj.centerIdx;
     const dist = track.cdist[centerIdx];
     const minDist = track.cdist[0];
@@ -171,23 +176,13 @@ export function applyBoundary(
     if (centerIdx <= 2) {
       const dBack = dist - minDist;
       if (dBack < margin) {
-        // Push forward (in local forward direction)
         const push = strength * (margin - dBack);
         accels[i2]     += forwardX * push;
         accels[i2 + 1] += forwardY * push;
       }
     }
 
-    // Front boundary (end of track)
-    if (centerIdx >= track.n - 3) {
-      const dFront = maxDist - dist;
-      if (dFront < margin) {
-        // Push backward (against forward direction)
-        const push = strength * (margin - dFront);
-        accels[i2]     -= forwardX * push;
-        accels[i2 + 1] -= forwardY * push;
-      }
-    }
+    // Note: no front boundary push — skiers exit the track instead
 
     // Hard clamp: if way outside, teleport back to just inside the boundary
     if (Math.abs(lateralOffset) > halfWidth + 2) {
@@ -200,7 +195,7 @@ export function applyBoundary(
 
 /**
  * Apply velocity damping to all particles.
- * (Unchanged from Phase 2)
+ * (Now handled inline in engine.ts to skip inactive particles)
  */
 export function applyDamping(
   velocities: Float32Array,
